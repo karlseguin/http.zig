@@ -653,6 +653,12 @@ pub const State = struct {
     // and body_len is set to body_pos once the terminating 0-sized chunk is seen.
     chunked: ?Chunked,
 
+    // The headers that decide how the request is framed and routed, recorded
+    // as they're parsed
+    content_length: ?[]const u8 = null,
+    transfer_encoding: ?[]const u8 = null,
+    has_host: bool = false,
+
     middlewares: std.StringHashMap(*anyopaque),
 
     const asUint = @import("url.zig").asUint;
@@ -727,6 +733,9 @@ pub const State = struct {
         self.chunked = null;
         self.method_string = null;
         self.protocol = null;
+        self.content_length = null;
+        self.transfer_encoding = null;
+        self.has_host = false;
 
         self.body_pos = 0;
         self.body_len = 0;
@@ -910,7 +919,7 @@ pub const State = struct {
                 // absolute-form, e.g. GET http://example.com/path?q. A server MUST
                 // accept it (RFC 9112 section 3.2.2). The path and query become the
                 // url, and the authority replaces the Host header (see
-                // checkHeaderValidity).
+                // applyAuthority).
                 const end_index = std.mem.indexOfAnyPos(u8, buf, 0, " \r\n") orelse return false;
                 if (buf[end_index] != ' ') return error.InvalidRequestTarget;
                 len = end_index + 1;
@@ -1035,6 +1044,8 @@ pub const State = struct {
                         }
 
                         const name = buf[0..i];
+                        try self.trackHeader(name, value);
+                        // a no-op past max_header_count
                         headers.add(name, value);
 
                         self.pos += next_line;
@@ -1072,35 +1083,42 @@ pub const State = struct {
         return false;
     }
 
-    // rejects duplicate Content-Length and duplicate Host
-    // returns the Content-Length
-    fn checkHeaderValidity(self: *State) !?[]const u8 {
-        var content_length: ?[]const u8 = null;
-        var host_index: ?usize = null;
-        const headers = &self.headers;
-        for (headers.keys[0..headers.len], headers.values[0..headers.len], 0..) |key, value, i| {
-            if (std.mem.eql(u8, key, "content-length")) {
-                if (content_length != null) return error.InvalidContentLength;
-                content_length = value;
-            } else if (std.mem.eql(u8, key, "host")) {
-                if (host_index != null) return error.InvalidHost;
-                host_index = i;
-            }
+    // Called for every header line, whether or not it fits in self.headers.
+    fn trackHeader(self: *State, name: []const u8, value: []const u8) !void {
+        switch (name.len) {
+            4 => if (std.mem.eql(u8, name, "host")) {
+                if (self.has_host) return error.InvalidHost;
+                self.has_host = true;
+            },
+            14 => if (std.mem.eql(u8, name, "content-length")) {
+                if (self.content_length != null) return error.InvalidContentLength;
+                self.content_length = value;
+            },
+            17 => if (std.mem.eql(u8, name, "transfer-encoding")) {
+                // We only accept "chunked", a second one can't be valid
+                if (self.transfer_encoding != null) return error.InvalidTransferEncoding;
+                self.transfer_encoding = value;
+            },
+            else => {},
         }
+    }
 
-        if (self.authority) |authority| {
-            // With an absolute-form request target, the Host header is ignored
-            // and the target's authority is used instead (RFC 9112 section 3.2.2).
-            if (host_index) |i| {
+    // With an absolute-form request target, the Host header is ignored and the
+    // target's authority is used instead (RFC 9112 section 3.2.2).
+    fn applyAuthority(self: *State) !void {
+        const authority = self.authority orelse return;
+        const headers = &self.headers;
+        for (headers.keys[0..headers.len], 0..) |key, i| {
+            if (std.mem.eql(u8, key, "host")) {
                 headers.values[i] = authority;
-            } else {
-                // add is a no-op when the headers are full, which would leave
-                // the request without a Host
-                if (headers.len == headers.keys.len) return error.InvalidHost;
-                headers.add("host", authority);
+                return;
             }
         }
-        return content_length;
+        // No stored Host (none sent, or it was past max_header_count). add is
+        // a no-op when the headers are full, which would leave the request
+        // without a Host.
+        if (headers.len == headers.keys.len) return error.InvalidHost;
+        headers.add("host", authority);
     }
 
     // The authority of an absolute-form target: host[:port], where host is a
@@ -1121,9 +1139,10 @@ pub const State = struct {
 
     // we've finished reading the header
     fn prepareForBody(self: *State, conn: *HTTPConn, req_arena: Allocator) !bool {
-        const content_length_str = try self.checkHeaderValidity();
+        try self.applyAuthority();
+        const content_length_str = self.content_length;
 
-        if (self.headers.get("transfer-encoding")) |te| {
+        if (self.transfer_encoding) |te| {
             if (!std.ascii.eqlIgnoreCase(te, "chunked")) {
                 return error.InvalidTransferEncoding;
             }
@@ -1913,6 +1932,42 @@ test "request: invalid transfer-encoding" {
     try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", .{});
     // Multi-coding with chunked is rejected
     try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", .{});
+    // As is a second Transfer-Encoding, whatever the first one is
+    try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", .{});
+    try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", .{});
+}
+
+// Headers past max_header_count are dropped, but the ones that frame the
+// request (and Host) must still be honored and checked for duplicates.
+// Otherwise a Content-Length past the cap leaves the body to be parsed as the
+// next request: request smuggling behind a proxy that allows more headers.
+test "request: framing headers past max_header_count" {
+    defer t.reset();
+    const config: Config = .{ .max_header_count = 2 };
+
+    {
+        const r = try testParse("POST / HTTP/1.1\r\nA: 1\r\nB: 2\r\nContent-Length: 5\r\n\r\nhello", config);
+        try t.expectString("hello", r.body().?);
+        // still dropped from the headers the application sees
+        try t.expectEqual(null, r.header("content-length"));
+    }
+
+    {
+        const r = try testParse("POST / HTTP/1.1\r\nA: 1\r\nB: 2\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", config);
+        try t.expectString("hello", r.body().?);
+    }
+
+    // duplicates where only the first one fits
+    try expectParseError(error.InvalidContentLength, "POST / HTTP/1.1\r\nContent-Length: 0\r\nB: 2\r\nContent-Length: 5\r\n\r\nhello", config);
+    try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nB: 2\r\nTransfer-Encoding: chunked\r\n\r\n", config);
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a\r\nB: 2\r\nHost: b\r\n\r\n", config);
+
+    // Content-Length and Transfer-Encoding together, with either past the cap
+    try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nContent-Length: 5\r\nB: 2\r\nTransfer-Encoding: chunked\r\n\r\n", config);
+    try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nB: 2\r\nContent-Length: 5\r\n\r\n", config);
+
+    // an invalid Transfer-Encoding past the cap is still rejected
+    try expectParseError(error.InvalidTransferEncoding, "POST / HTTP/1.1\r\nA: 1\r\nB: 2\r\nTransfer-Encoding: gzip\r\n\r\n", config);
 }
 
 test "request: invalid chunked framing" {
