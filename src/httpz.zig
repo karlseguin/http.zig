@@ -687,7 +687,7 @@ pub fn upgradeWebsocket(comptime H: type, req: *Request, res: *Response, ctx: an
     const ws_worker: *websocket.server.Worker(H) = @ptrCast(@alignCast(http_conn.ws_worker));
 
     var hc = try ws_worker.createConn(http_conn.stream.socket.handle, http_conn.address, worker.timestamp(http_conn.io));
-    errdefer ws_worker.cleanupConn(hc);
+    errdefer ws_worker.releaseConn(hc);
 
     hc.handler = try H.init(&hc.conn, ctx);
 
@@ -1092,6 +1092,235 @@ const ShutdownDisownHandler = struct {
         // We're the owner now, so we're the one that closes it. httpz must not
         // close it again during shutdown.
         posix.close(socket);
+    }
+};
+
+// Stopping the server while a websocket handler is still in clientMessage.
+// The websocket connections may only be shut down (which calls the handler's
+// close() and closes the socket) once that call has returned: before, httpz
+// shut them down as soon as the event loop stopped, while the thread pool was
+// still running.
+test "httpz: websocket handler still in clientMessage at shutdown" {
+    const H = ShutdownWebsocketHandler;
+    H.in_message.store(false, .release);
+    H.may_finish.store(false, .release);
+    H.closed.store(false, .release);
+    H.closed_during_message.store(false, .release);
+
+    var server = try Server(H).init(t.io, t.allocator, .{ .address = .localhost(6998) }, H{});
+    var router = try server.router(.{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+
+    {
+        const stream = testStream(6998);
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        const w = &writer.interface;
+        try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+        var res = testReadHeader(stream);
+        res.deinit();
+
+        try w.writeAll(&websocket.frameText("wait"));
+        while (H.in_message.load(.acquire) == false) {
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        }
+
+        // The handler is parked inside clientMessage. Stop the server, give
+        // it time to (wrongly) shut the connection down, then let it finish.
+        server.stop();
+        try t.io.sleep(.fromMilliseconds(50), .awake);
+        H.may_finish.store(true, .release);
+    }
+
+    thrd.join();
+    server.deinit();
+
+    try t.expectEqual(true, H.closed.load(.acquire));
+    try t.expectEqual(false, H.closed_during_message.load(.acquire));
+}
+
+// An ended websocket session must give back everything it held: its socket,
+// and in nonblocking mode its Conn and its slot in the worker's max_conn.
+// With max_conn = 2, leaking slots stops the worker from accepting anything
+// after the second session.
+test "httpz: ended websocket sessions release their socket and connection slot" {
+    const H = WebsocketSlotTest;
+    H.socket_count = 0;
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6999),
+        .workers = .{ .count = 1, .max_conn = 2 },
+    }, H{});
+    var router = try server.router(.{});
+    router.get("/", H.index, .{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    for (0..6) |i| {
+        const stream = testStream(6999);
+        defer stream.close(t.io);
+
+        var writer = stream.writer(t.io, &.{});
+        const w = &writer.interface;
+        try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+        var res = testReadHeader(stream);
+        defer res.deinit();
+        try t.expectEqual(101, res.status);
+
+        try w.writeAll(&websocket.frameText("hello"));
+        var buf: [16]u8 = undefined;
+        try H.readExactly(stream, buf[0..7]);
+        try t.expectString("hello", buf[2..7]);
+
+        if (i % 2 == 0) {
+            // The handler closes the connection on "close". Otherwise, the
+            // client just goes away.
+            try w.writeAll(&websocket.frameText("close"));
+            try H.readExactly(stream, buf[0..4]);
+            try t.expectString(&.{ 136, 2, 3, 232 }, buf[0..4]);
+        }
+    }
+
+    {
+        // the worker still accepts and serves connections
+        const stream = testStream(6999);
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        var res = testReadParsed(stream);
+        defer res.deinit();
+        try t.expectEqual(200, res.status);
+    }
+
+    // Every session's server-side socket must be closed. Sockets are
+    // identified by inode (fd numbers get reused), via /proc, so Linux only.
+    if (comptime builtin.os.tag != .linux) return;
+    try t.expectEqual(6, H.socket_count);
+    for (H.sockets[0..H.socket_count]) |*socket| {
+        const link = std.mem.sliceTo(socket, 0);
+        // sockets are closed asynchronously, give the server a moment
+        var waited_ms: usize = 0;
+        while (H.isOpen(link)) : (waited_ms += 10) {
+            if (waited_ms == 1000) {
+                std.debug.print("server socket still open: {s}\n", .{link});
+                return error.SocketLeaked;
+            }
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+}
+
+const WebsocketSlotTest = struct {
+    // "socket:[inode]" of each session's server-side socket. Sessions run one
+    // at a time, so no locking.
+    var sockets: [8][32:0]u8 = undefined;
+    var socket_count: usize = 0;
+
+    pub const WebsocketHandler = struct {
+        conn: *websocket.Conn,
+
+        pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+            if (comptime builtin.os.tag == .linux) {
+                const link = (try fdLink(conn.stream.socket.handle, &sockets[socket_count])) orelse return error.NoFdLink;
+                sockets[socket_count][link.len] = 0;
+                socket_count += 1;
+            }
+            return .{ .conn = conn };
+        }
+
+        pub fn clientMessage(self: *WebsocketHandler, data: []const u8) !void {
+            if (std.mem.eql(u8, data, "close")) {
+                self.conn.close(.{}) catch {};
+                return;
+            }
+            try self.conn.write(data);
+        }
+    };
+
+    pub fn upgrade(_: WebsocketSlotTest, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
+    }
+
+    pub fn index(_: WebsocketSlotTest, _: *Request, res: *Response) !void {
+        res.body = "ok";
+    }
+
+    // What /proc/self/fd/<fd> points to, or null if fd isn't open.
+    fn fdLink(fd: posix.fd_t, buf: []u8) !?[]const u8 {
+        var path_buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/self/fd/{d}", .{fd}, 0);
+        const n = std.c.readlink(path.ptr, buf.ptr, buf.len);
+        if (n < 0) return null;
+        return buf[0..@intCast(n)];
+    }
+
+    fn isOpen(link: []const u8) bool {
+        var buf: [64]u8 = undefined;
+        for (0..4096) |fd| {
+            const l = (fdLink(@intCast(fd), &buf) catch unreachable) orelse continue;
+            if (std.mem.eql(u8, l, link)) return true;
+        }
+        return false;
+    }
+
+    // testStream sets a short read timeout, so retry WouldBlock for a while
+    fn readExactly(stream: Io.net.Stream, buf: []u8) !void {
+        var pos: usize = 0;
+        var waits: usize = 0;
+        while (pos < buf.len) {
+            const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+                error.WouldBlock => {
+                    waits += 1;
+                    if (waits == 100) return error.Timeout;
+                    continue;
+                },
+                else => return err,
+            };
+            if (n == 0) return error.Closed;
+            pos += n;
+        }
+    }
+};
+
+const ShutdownWebsocketHandler = struct {
+    var in_message: std.atomic.Value(bool) = .init(false);
+    var may_finish: std.atomic.Value(bool) = .init(false);
+    var closed: std.atomic.Value(bool) = .init(false);
+    var closed_during_message: std.atomic.Value(bool) = .init(false);
+
+    pub const WebsocketHandler = struct {
+        pub fn init(_: *websocket.Conn, _: void) !WebsocketHandler {
+            return .{};
+        }
+
+        pub fn clientMessage(_: *WebsocketHandler, _: []const u8) !void {
+            in_message.store(true, .release);
+            defer in_message.store(false, .release);
+            while (may_finish.load(.acquire) == false) {
+                try t.io.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+
+        pub fn close(_: *WebsocketHandler) void {
+            if (in_message.load(.acquire)) {
+                closed_during_message.store(true, .release);
+            }
+            closed.store(true, .release);
+        }
+    };
+
+    pub fn upgrade(_: ShutdownWebsocketHandler, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
     }
 };
 

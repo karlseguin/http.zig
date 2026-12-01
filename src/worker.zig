@@ -379,6 +379,12 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
         // that alone) and the worker thread will process it.
         handover_list: ConcurrentList(Conn(WSH)),
 
+        // Websocket connections whose session has ended. The thread pool has
+        // already cleaned up the websocket side (and closed the socket); the
+        // worker frees the Conn and its slot (self.len). Like handover_list,
+        // the thread pool inserts and the worker drains it in processSignal.
+        ws_closed_list: ConcurrentList(Conn(WSH)),
+
         // A pool of HTTPConn objects. The pool maintains a configured min # of these.
         // An HTTPConn is relatively expensive, since we pre-allocate all types
         // of things (a Request.State and Response.State).
@@ -458,6 +464,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 .active_list = .{},
                 .request_list = .{},
                 .handover_list = .{},
+                .ws_closed_list = .{},
                 .keepalive_list = .{},
                 .buffer_pool = buffer_pool,
                 .conn_mem_pool = conn_mem_pool,
@@ -480,6 +487,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             // reading a parsed message that holds zero-copy slices into those
             // buffers, so joining afterward would be too late -> use-after-free.
             self.thread_pool.stop();
+
+            // Only safe when no handler can be running so the handlers cannot
+            // be in clientMessage.
+            self.websocket.shutdown();
 
             self.websocket.deinit();
             allocator.destroy(self.websocket);
@@ -521,7 +532,6 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 return;
             };
             ready_sem.post(io);
-            defer self.websocket.shutdown();
 
             var now = timestamp(io);
             var last_timeout = now;
@@ -777,6 +787,24 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
         fn processSignal(self: *Self, closed_bool: *bool) void {
             const io = self.io;
             const loop = &self.loop;
+
+            {
+                const wcl = &self.ws_closed_list;
+                var c = blk: {
+                    wcl.mut.lockUncancelable(io);
+                    defer wcl.mut.unlock(io);
+                    const head = wcl.inner.head;
+                    wcl.inner = .{};
+                    break :blk head;
+                };
+                while (c) |conn| {
+                    c = conn.next;
+                    closed_bool.* = true;
+                    self.len -= 1;
+                    self.conn_mem_pool.destroy(conn);
+                }
+            }
+
             var hl = &self.handover_list;
 
             // We take the handover list, and then re-initialize it. We do this
@@ -910,11 +938,9 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             const success = self.websocket.worker.dataAvailable(hc, thread_buf);
             if (success == false) {
                 ws_conn.close(.{ .code = 4997, .reason = "wsz" }) catch {};
-                self.websocket.cleanupConn(hc);
-                conn.releaseProcessing();
+                self.websocketClosed(conn, hc);
             } else if (ws_conn.isClosed()) {
-                self.websocket.cleanupConn(hc);
-                conn.releaseProcessing();
+                self.websocketClosed(conn, hc);
             } else {
                 // Release `processing` before re-arming. With EPOLLONESHOT, re-arming
                 // while still holding `processing` loses a read that arrives in the
@@ -928,9 +954,15 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 self.loop.rearmRead(conn) catch |err| {
                     log.debug("({f}) failed to add read event monitor: {}", .{ ws_conn.address, err });
                     ws_conn.close(.{ .code = 4998, .reason = "wsz" }) catch {};
-                    self.websocket.cleanupConn(hc);
+                    self.websocketClosed(conn, hc);
                 };
             }
+        }
+
+        fn websocketClosed(self: *Self, conn: *Conn(WSH), hc: *ws.HandlerConn(WSH)) void {
+            self.websocket.cleanupConn(hc);
+            self.ws_closed_list.insert(self.io, conn);
+            self.loop.signal() catch |err| log.err("failed to signal worker: {}", .{err});
         }
 
         fn disown(self: *Self, conn: *Conn(WSH)) void {
