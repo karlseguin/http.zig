@@ -36,6 +36,7 @@ pub fn Blocking(comptime S: type, comptime WSH: type) type {
         timeout_request: ?Timeout,
         timeout_keepalive: ?Timeout,
         timeout_write_error: Timeout,
+        timeout_write: ?Timeout,
         retain_allocated_bytes_keepalive: usize,
         sockets: TrackedSockets,
         thread_pool: ThreadPool(Self.handleConnection),
@@ -112,6 +113,7 @@ pub fn Blocking(comptime S: type, comptime WSH: type) type {
                 .timeout_request = timeout_request,
                 .timeout_keepalive = timeout_keepalive,
                 .timeout_write_error = Timeout.init(5),
+                .timeout_write = if (config.timeout.write) |sec| Timeout.init(sec) else null,
                 .retain_allocated_bytes_keepalive = retain_allocated_bytes_keepalive,
             };
         }
@@ -168,6 +170,14 @@ pub fn Blocking(comptime S: type, comptime WSH: type) type {
             self.sockets.add(io, &tracked);
             // no-op if the socket already left the list (closed, disowned or handed to websocket)
             defer tracked.remove(io);
+
+            if (self.timeout_write) |to| {
+                posix.setsockopt(socket, posix.SOL.SOCKET, posix.SO.SNDTIMEO, &to.timeval) catch |err| {
+                    log.err("Failed to set write timeout: {}", .{err});
+                    tracked.close(io);
+                    return;
+                };
+            }
 
             var conn = self.http_conn_pool.acquire() catch |err| {
                 log.err("Failed to initialize connection: {}", .{err});
@@ -415,6 +425,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
         // connections that are closest to timeing out at the head.
         timeout_keepalive: u32,
 
+        // SO_SNDTIMEO for every accepted socket. It only applies to writes
+        // once a socket is in blocking mode (see HTTPConn.writeAll).
+        timeout_write: ?[@sizeOf(posix.timeval)]u8,
+
         const Self = @This();
 
         const Loop = switch (loopType()) {
@@ -472,6 +486,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 .max_conn = config.workers.max_conn orelse 8_192,
                 .timeout_request = config.timeout.request orelse MAX_TIMEOUT,
                 .timeout_keepalive = config.timeout.keepalive orelse MAX_TIMEOUT,
+                .timeout_write = if (config.timeout.write) |sec| std.mem.toBytes(posix.timeval{ .sec = @intCast(sec), .usec = 0 }) else null,
                 .retain_allocated_bytes = config.workers.retain_allocated_bytes orelse 8192,
             };
         }
@@ -751,6 +766,10 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 const nonblocking = @as(u32, @bitCast(posix.O{ .NONBLOCK = true }));
                 std.debug.assert(socket_flags & nonblocking == nonblocking);
 
+                if (self.timeout_write) |*timeval| {
+                    try posix.setsockopt(socket, posix.SOL.SOCKET, posix.SO.SNDTIMEO, timeval);
+                }
+
                 const conn = try self.conn_mem_pool.create(self.allocator);
                 errdefer self.conn_mem_pool.destroy(conn);
 
@@ -899,7 +918,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
             self.server.handleRequest(http_conn, thread_buf);
 
             var handover = http_conn.handover;
-            http_conn.requestDone(self.retain_allocated_bytes, handover == .keepalive or handover == .websocket) catch {
+            http_conn.requestDone(self.retain_allocated_bytes, handover == .keepalive) catch {
                 // This means we failed to put the connection into
                 // nonblocking mode. Rare, but safer to close the connection
                 // at this point.
@@ -1989,17 +2008,19 @@ pub const HTTPConn = struct {
         }
     }
 
+    // On a nonblocking socket, WouldBlock means the send buffer is full: we
+    // switch to blocking mode and carry on. On a blocking socket, it means
+    // SO_SNDTIMEO (config.timeout.write) expired.
     pub fn writeAll(self: *HTTPConn, data: []const u8) !void {
         var i: usize = 0;
-        var blocking = false;
 
         const socket = self.stream.socket.handle;
 
         while (i < data.len) {
             const n = posix.write(socket, data[i..]) catch |err| switch (err) {
                 error.WouldBlock => {
+                    if (self._io_mode == .blocking) return error.Timeout;
                     try self.blockingMode();
-                    blocking = true;
                     continue;
                 },
                 else => return err,
@@ -2019,6 +2040,7 @@ pub const HTTPConn = struct {
         while (true) {
             var n = posix.writev(socket, vec[i..]) catch |err| switch (err) {
                 error.WouldBlock => {
+                    if (self._io_mode == .blocking) return error.Timeout;
                     try self.blockingMode();
                     continue;
                 },

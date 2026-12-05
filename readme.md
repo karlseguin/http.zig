@@ -1071,6 +1071,10 @@ var server = try httpz.Server(void).init(io, allocator, .{
 
         // Maximum number of a requests allowed on a single keepalive connection
         .request_count = null,
+
+        // Time in seconds that a write can wait for the client to read
+        // (HTTP responses and websocket messages). null disables it.
+        .write = 10,
     },
     .websocket = .{
         // refer to https://github.com/karlseguin/websocket.zig#config
@@ -1109,7 +1113,7 @@ In blocking mode, `config.workers.large_buffer_count` defaults to the size of th
 
 In blocking mode, `config.workers.max_conn` and `config.workers.min_conn` are ignored. The maximum number of connections is simply the size of the thread_pool.
 
-If you aren't using a reverse proxy, you should always set the `config.timeout.request`, `config.timeout.keepalive` and `config.timeout.request_count` settings. In blocking mode, consider using conservative values: say 5/5/5 (5 second request timeout, 5 second keepalive timeout, and 5 keepalive count). You can monitor the `httpz_timeout_active` metric to see if the request timeout is too low.
+If you aren't using a reverse proxy, you should always set the `config.timeout.request`, `config.timeout.keepalive`, `config.timeout.request_count` and `config.timeout.write` settings. In blocking mode, consider using conservative values: say 5/5/5 (5 second request timeout, 5 second keepalive timeout, and 5 keepalive count). You can monitor the `httpz_timeout_active` metric to see if the request timeout is too low.
 
 ## Timeouts
 
@@ -1122,6 +1126,8 @@ The connection alternates between these two timeouts. It starts with a timeout o
 The `timeout.request_count` is the number of individual requests allowed within a single keepalive session. This protects against a client consuming the connection by sending unlimited meaningless but valid HTTP requests.
 
 When the three are combined, it should be difficult for a problematic client to stay connected indefinitely.
+
+The `timeout.write` is the time, in seconds, that writing to a connection can wait for the client to read. It applies to HTTP responses and to websocket messages. Without it, a client that stops reading holds the thread writing to it forever: enough such clients can tie up the whole thread pool. A write that times out fails with `error.Timeout` and the connection is closed, since part of the response or message may already have been sent. It defaults to 10 seconds. When `null`, writes have no timeout.
 
 If you're running httpz on Windows (or, more generally, where <code>httpz.blockingMode()</code> returns true), please <a href="#blocking-mode">read the section</a> as this mode of operation is more susceptible to DOS.
 

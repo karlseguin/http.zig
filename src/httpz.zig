@@ -698,12 +698,15 @@ pub fn upgradeWebsocket(comptime H: type, req: *Request, res: *Response, ctx: an
         }
     }
 
+    // From here on, websocket.zig writes to the socket (afterInit can too), and
+    // its writes assume a blocking socket, like the ones its own accept makes.
+    // Our event loop still drives reads, one read per readiness event, so they
+    // don't block. (A no-op in blocking mode.)
+    try http_conn.blockingMode();
+
     var reply_buf: [512]u8 = undefined;
     const reply = try websocket.Handshake.createReply(key, null, compression, &reply_buf);
-    var writer = http_conn.stream.writer(http_conn.io, &.{});
-    const w = &writer.interface;
-    try w.writeAll(reply);
-    try w.flush();
+    try http_conn.writeAll(reply);
 
     if (comptime std.meta.hasFn(H, "afterInit")) {
         const params = @typeInfo(@TypeOf(H.afterInit)).@"fn".param_types;
@@ -1286,6 +1289,294 @@ const WebsocketSlotTest = struct {
             };
             if (n == 0) return error.Closed;
             pos += n;
+        }
+    }
+};
+
+// An upgraded socket is written to by websocket.zig, which assumes a blocking
+// socket (its own accept clears O_NONBLOCK). If httpz hands it over in
+// nonblocking mode, a write to a client that isn't keeping up fails with
+// WouldBlock after a partial write, and the client gets a truncated frame.
+// The client here waits before reading a frame much larger than the socket
+// buffers.
+test "httpz: websocket write to a slow reader sends the whole frame" {
+    const H = SlowReaderWebsocketHandler;
+    H.write_done.store(false, .release);
+    H.write_failed.store(false, .release);
+
+    var server = try Server(H).init(t.io, t.allocator, .{ .address = .localhost(6991) }, H{});
+    var router = try server.router(.{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const stream = testStream(6991);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+    var res = testReadHeader(stream);
+    defer res.deinit();
+    try t.expectEqual(101, res.status);
+
+    try w.writeAll(&websocket.frameText("big"));
+
+    // let the server fill the socket buffers before we read anything
+    try t.io.sleep(.fromMilliseconds(200), .awake);
+
+    const header_len = 10;
+    const total = header_len + H.payload_len;
+    const buf = try t.allocator.alloc(u8, total);
+    defer t.allocator.free(buf);
+
+    var pos: usize = 0;
+    var waits: usize = 0;
+    while (pos < total) {
+        const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                // nothing more is coming if the write already failed
+                if (H.write_done.load(.acquire) or waits == 250) break;
+                waits += 1;
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0) break;
+        pos += n;
+        waits = 0;
+    }
+
+    try t.expectEqual(false, H.write_failed.load(.acquire));
+    try t.expectEqual(total, pos);
+    try t.expectEqual(0x81, buf[0]);
+    try t.expectEqual(127, buf[1]);
+    try t.expectEqual(H.payload_len, std.mem.readInt(u64, buf[2..10], .big));
+    for (buf[header_len..], 0..) |b, i| {
+        if (b != H.payloadByte(i)) {
+            std.debug.print("payload mismatch at {d}\n", .{i});
+            return error.PayloadMismatch;
+        }
+    }
+}
+
+// With config.timeout.write, a write to a client that stopped reading fails
+// instead of holding the thread forever, and the connection is closed (part
+// of a frame may have been sent).
+test "httpz: websocket write timeout" {
+    const H = WriteTimeoutHandler;
+    H.reset();
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6990),
+        .timeout = .{ .write = 1 },
+    }, H{});
+    var router = try server.router(.{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const stream = testStream(6990);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+    var res = testReadHeader(stream);
+    defer res.deinit();
+    try t.expectEqual(101, res.status);
+
+    // and then never read
+    try w.writeAll(&websocket.frameText("big"));
+    try H.waitForWrite(10_000);
+
+    try t.expectEqual(error.Timeout, H.write_error.?);
+    try t.expectEqual(true, H.closed_after_error);
+
+    // the server closed its end: everything that was sent, then EOF
+    try H.readUntilClosed(stream);
+}
+
+// A response to a client that stopped reading must not tie up the only pool
+// thread forever: once the write times out, other requests get served.
+test "httpz: http write timeout frees the thread" {
+    const H = WriteTimeoutHandler;
+    H.reset();
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6989),
+        .timeout = .{ .write = 1 },
+        .thread_pool = .{ .count = 1 },
+        .workers = .{ .count = 1 },
+    }, H{});
+    var router = try server.router(.{});
+    router.get("/big", H.big, .{});
+    router.get("/small", H.small, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const slow = testStream(6989);
+    defer slow.close(t.io);
+    var slow_writer = slow.writer(t.io, &.{});
+    try slow_writer.interface.writeAll("GET /big HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    // and then never read
+
+    while (H.big_started.load(.acquire) == false) {
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    const stream = testStream(6989);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    try writer.interface.writeAll("GET /small HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+
+    // allow for the 1s write timeout, but not forever
+    const expected = "HTTP/1.1 200 \r\nContent-Length: 5\r\n\r\nsmall";
+    var buf: [100]u8 = undefined;
+    var pos: usize = 0;
+    var waits: usize = 0;
+    while (pos < expected.len) {
+        const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                waits += 1;
+                // 20ms read timeout
+                if (waits == 250) return error.SmallRequestNotServed;
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0) return error.Closed;
+        pos += n;
+    }
+    try t.expectString(expected, buf[0..pos]);
+
+    // and the slow connection was closed
+    try H.readUntilClosed(slow);
+}
+
+const WriteTimeoutHandler = struct {
+    const payload_len = 32 * 1024 * 1024;
+    var write_done: std.atomic.Value(bool) = .init(false);
+    var big_started: std.atomic.Value(bool) = .init(false);
+    var write_error: ?anyerror = null;
+    var closed_after_error = false;
+
+    fn reset() void {
+        write_done.store(false, .release);
+        big_started.store(false, .release);
+        write_error = null;
+        closed_after_error = false;
+    }
+
+    fn waitForWrite(timeout_ms: usize) !void {
+        var waited: usize = 0;
+        while (write_done.load(.acquire) == false) : (waited += 10) {
+            if (waited >= timeout_ms) return error.WriteNeverFinished;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+
+    // reads (and discards) until EOF
+    fn readUntilClosed(stream: Io.net.Stream) !void {
+        var buf: [65536]u8 = undefined;
+        var waits: usize = 0;
+        while (true) {
+            const n = posix.read(stream.socket.handle, &buf) catch |err| switch (err) {
+                error.WouldBlock => {
+                    waits += 1;
+                    if (waits == 250) return error.NotClosed;
+                    continue;
+                },
+                error.ConnectionResetByPeer => return,
+                else => return err,
+            };
+            if (n == 0) return;
+            waits = 0;
+        }
+    }
+
+    pub fn big(_: WriteTimeoutHandler, _: *Request, res: *Response) !void {
+        big_started.store(true, .release);
+        const body = try res.arena.alloc(u8, payload_len);
+        @memset(body, 'b');
+        res.body = body;
+    }
+
+    pub fn small(_: WriteTimeoutHandler, _: *Request, res: *Response) !void {
+        res.body = "small";
+    }
+
+    pub const WebsocketHandler = struct {
+        conn: *websocket.Conn,
+
+        pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+            return .{ .conn = conn };
+        }
+
+        pub fn clientMessage(self: *WebsocketHandler, _: []const u8) !void {
+            defer write_done.store(true, .release);
+            const payload = try t.allocator.alloc(u8, payload_len);
+            defer t.allocator.free(payload);
+            @memset(payload, 'w');
+
+            self.conn.write(payload) catch |err| {
+                write_error = err;
+                closed_after_error = self.conn.isClosed();
+                return;
+            };
+        }
+    };
+
+    pub fn upgrade(_: WriteTimeoutHandler, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
+    }
+};
+
+const SlowReaderWebsocketHandler = struct {
+    // well past the default loopback send + receive buffers combined
+    const payload_len = 32 * 1024 * 1024;
+    var write_done: std.atomic.Value(bool) = .init(false);
+    var write_failed: std.atomic.Value(bool) = .init(false);
+
+    fn payloadByte(i: usize) u8 {
+        return @intCast(i % 251);
+    }
+
+    pub const WebsocketHandler = struct {
+        conn: *websocket.Conn,
+
+        pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+            return .{ .conn = conn };
+        }
+
+        pub fn clientMessage(self: *WebsocketHandler, _: []const u8) !void {
+            defer write_done.store(true, .release);
+            const payload = try t.allocator.alloc(u8, payload_len);
+            defer t.allocator.free(payload);
+            for (payload, 0..) |*b, i| b.* = payloadByte(i);
+
+            self.conn.write(payload) catch |err| {
+                std.debug.print("websocket write failed: {}\n", .{err});
+                write_failed.store(true, .release);
+            };
+        }
+    };
+
+    pub fn upgrade(_: SlowReaderWebsocketHandler, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
         }
     }
 };
