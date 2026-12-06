@@ -88,6 +88,10 @@ pub const Config = struct {
         request: ?u32 = null,
         keepalive: ?u32 = null,
         request_count: ?usize = null,
+        // Seconds a blocked socket write can wait for the client to read, for
+        // both HTTP responses and websocket messages. A write that times out
+        // fails with error.Timeout and the connection is closed. null disables it.
+        write: ?u32 = 10,
     };
 
     pub const Websocket = struct {
