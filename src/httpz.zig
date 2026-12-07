@@ -440,6 +440,10 @@ pub fn Server(comptime H: type) type {
                 for (threads) |thrd| {
                     thrd.join();
                 }
+
+                // Closed here rather than in stop(): until its thread exits, a
+                // worker can still re-arm the listener in its event loop.
+                posix.close(listener);
             }
         }
 
@@ -469,15 +473,17 @@ pub fn Server(comptime H: type) type {
                 w.stop();
             }
 
-            if (self._listener) |l| {
-                if (comptime blockingMode()) {
+            if (comptime blockingMode()) {
+                if (self._listener) |l| {
                     // necessary to unblock accept on linux
                     // (which might not be that necessary since, on Linux,
                     // NonBlocking should be used)
                     posix.shutdown(l, .recv) catch {};
+                    posix.close(l);
                 }
-                posix.close(l);
             }
+            // In nonblocking mode, listen() closes the listener once its
+            // workers have exited.
         }
 
         pub fn router(self: *Self, config: RouterConfig) !*Router(H, ActionArg) {
@@ -681,7 +687,7 @@ pub fn upgradeWebsocket(comptime H: type, req: *Request, res: *Response, ctx: an
     const ws_worker: *websocket.server.Worker(H) = @ptrCast(@alignCast(http_conn.ws_worker));
 
     var hc = try ws_worker.createConn(http_conn.stream.socket.handle, http_conn.address, worker.timestamp(http_conn.io));
-    errdefer ws_worker.cleanupConn(hc);
+    errdefer ws_worker.releaseConn(hc);
 
     hc.handler = try H.init(&hc.conn, ctx);
 
@@ -692,12 +698,15 @@ pub fn upgradeWebsocket(comptime H: type, req: *Request, res: *Response, ctx: an
         }
     }
 
+    // From here on, websocket.zig writes to the socket (afterInit can too), and
+    // its writes assume a blocking socket, like the ones its own accept makes.
+    // Our event loop still drives reads, one read per readiness event, so they
+    // don't block. (A no-op in blocking mode.)
+    try http_conn.blockingMode();
+
     var reply_buf: [512]u8 = undefined;
     const reply = try websocket.Handshake.createReply(key, null, compression, &reply_buf);
-    var writer = http_conn.stream.writer(http_conn.io, &.{});
-    const w = &writer.interface;
-    try w.writeAll(reply);
-    try w.flush();
+    try http_conn.writeAll(reply);
 
     if (comptime std.meta.hasFn(H, "afterInit")) {
         const params = @typeInfo(@TypeOf(H.afterInit)).@"fn".param_types;
@@ -1086,6 +1095,766 @@ const ShutdownDisownHandler = struct {
         // We're the owner now, so we're the one that closes it. httpz must not
         // close it again during shutdown.
         posix.close(socket);
+    }
+};
+
+// Stopping the server while a websocket handler is still in clientMessage.
+// The websocket connections may only be shut down (which calls the handler's
+// close() and closes the socket) once that call has returned: before, httpz
+// shut them down as soon as the event loop stopped, while the thread pool was
+// still running.
+test "httpz: websocket handler still in clientMessage at shutdown" {
+    const H = ShutdownWebsocketHandler;
+    H.in_message.store(false, .release);
+    H.may_finish.store(false, .release);
+    H.closed.store(false, .release);
+    H.closed_during_message.store(false, .release);
+
+    var server = try Server(H).init(t.io, t.allocator, .{ .address = .localhost(6998) }, H{});
+    var router = try server.router(.{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+
+    {
+        const stream = testStream(6998);
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        const w = &writer.interface;
+        try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+        var res = testReadHeader(stream);
+        res.deinit();
+
+        try w.writeAll(&websocket.frameText("wait"));
+        while (H.in_message.load(.acquire) == false) {
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        }
+
+        // The handler is parked inside clientMessage. Stop the server, give
+        // it time to (wrongly) shut the connection down, then let it finish.
+        server.stop();
+        try t.io.sleep(.fromMilliseconds(50), .awake);
+        H.may_finish.store(true, .release);
+    }
+
+    thrd.join();
+    server.deinit();
+
+    try t.expectEqual(true, H.closed.load(.acquire));
+    try t.expectEqual(false, H.closed_during_message.load(.acquire));
+}
+
+// An ended websocket session must give back everything it held: its socket,
+// and in nonblocking mode its Conn and its slot in the worker's max_conn.
+// With max_conn = 2, leaking slots stops the worker from accepting anything
+// after the second session.
+test "httpz: ended websocket sessions release their socket and connection slot" {
+    const H = WebsocketSlotTest;
+    H.socket_count = 0;
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6999),
+        .workers = .{ .count = 1, .max_conn = 2 },
+    }, H{});
+    var router = try server.router(.{});
+    router.get("/", H.index, .{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    for (0..6) |i| {
+        const stream = testStream(6999);
+        defer stream.close(t.io);
+
+        var writer = stream.writer(t.io, &.{});
+        const w = &writer.interface;
+        try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+        var res = testReadHeader(stream);
+        defer res.deinit();
+        try t.expectEqual(101, res.status);
+
+        try w.writeAll(&websocket.frameText("hello"));
+        var buf: [16]u8 = undefined;
+        try H.readExactly(stream, buf[0..7]);
+        try t.expectString("hello", buf[2..7]);
+
+        if (i % 2 == 0) {
+            // The handler closes the connection on "close". Otherwise, the
+            // client just goes away.
+            try w.writeAll(&websocket.frameText("close"));
+            try H.readExactly(stream, buf[0..4]);
+            try t.expectString(&.{ 136, 2, 3, 232 }, buf[0..4]);
+        }
+    }
+
+    {
+        // the worker still accepts and serves connections
+        const stream = testStream(6999);
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        var res = testReadParsed(stream);
+        defer res.deinit();
+        try t.expectEqual(200, res.status);
+    }
+
+    // Every session's server-side socket must be closed. Sockets are
+    // identified by inode (fd numbers get reused), via /proc, so Linux only.
+    if (comptime builtin.os.tag != .linux) return;
+    try t.expectEqual(6, H.socket_count);
+    for (H.sockets[0..H.socket_count]) |*socket| {
+        const link = std.mem.sliceTo(socket, 0);
+        // sockets are closed asynchronously, give the server a moment
+        var waited_ms: usize = 0;
+        while (H.isOpen(link)) : (waited_ms += 10) {
+            if (waited_ms == 1000) {
+                std.debug.print("server socket still open: {s}\n", .{link});
+                return error.SocketLeaked;
+            }
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+}
+
+const WebsocketSlotTest = struct {
+    // "socket:[inode]" of each session's server-side socket. Sessions run one
+    // at a time, so no locking.
+    var sockets: [8][32:0]u8 = undefined;
+    var socket_count: usize = 0;
+
+    pub const WebsocketHandler = struct {
+        conn: *websocket.Conn,
+
+        pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+            if (comptime builtin.os.tag == .linux) {
+                const link = (try fdLink(conn.stream.socket.handle, &sockets[socket_count])) orelse return error.NoFdLink;
+                sockets[socket_count][link.len] = 0;
+                socket_count += 1;
+            }
+            return .{ .conn = conn };
+        }
+
+        pub fn clientMessage(self: *WebsocketHandler, data: []const u8) !void {
+            if (std.mem.eql(u8, data, "close")) {
+                self.conn.close(.{}) catch {};
+                return;
+            }
+            try self.conn.write(data);
+        }
+    };
+
+    pub fn upgrade(_: WebsocketSlotTest, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
+    }
+
+    pub fn index(_: WebsocketSlotTest, _: *Request, res: *Response) !void {
+        res.body = "ok";
+    }
+
+    // What /proc/self/fd/<fd> points to, or null if fd isn't open.
+    fn fdLink(fd: posix.fd_t, buf: []u8) !?[]const u8 {
+        var path_buf: [32]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buf, "/proc/self/fd/{d}", .{fd}, 0);
+        const n = std.c.readlink(path.ptr, buf.ptr, buf.len);
+        if (n < 0) return null;
+        return buf[0..@intCast(n)];
+    }
+
+    fn isOpen(link: []const u8) bool {
+        var buf: [64]u8 = undefined;
+        for (0..4096) |fd| {
+            const l = (fdLink(@intCast(fd), &buf) catch unreachable) orelse continue;
+            if (std.mem.eql(u8, l, link)) return true;
+        }
+        return false;
+    }
+
+    // testStream sets a short read timeout, so retry WouldBlock for a while
+    fn readExactly(stream: Io.net.Stream, buf: []u8) !void {
+        var pos: usize = 0;
+        var waits: usize = 0;
+        while (pos < buf.len) {
+            const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+                error.WouldBlock => {
+                    waits += 1;
+                    if (waits == 100) return error.Timeout;
+                    continue;
+                },
+                else => return err,
+            };
+            if (n == 0) return error.Closed;
+            pos += n;
+        }
+    }
+};
+
+// An upgraded socket is written to by websocket.zig, which assumes a blocking
+// socket (its own accept clears O_NONBLOCK). If httpz hands it over in
+// nonblocking mode, a write to a client that isn't keeping up fails with
+// WouldBlock after a partial write, and the client gets a truncated frame.
+// The client here waits before reading a frame much larger than the socket
+// buffers.
+test "httpz: websocket write to a slow reader sends the whole frame" {
+    const H = SlowReaderWebsocketHandler;
+    H.write_done.store(false, .release);
+    H.write_failed.store(false, .release);
+
+    var server = try Server(H).init(t.io, t.allocator, .{ .address = .localhost(6991) }, H{});
+    var router = try server.router(.{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const stream = testStream(6991);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+    var res = testReadHeader(stream);
+    defer res.deinit();
+    try t.expectEqual(101, res.status);
+
+    try w.writeAll(&websocket.frameText("big"));
+
+    // let the server fill the socket buffers before we read anything
+    try t.io.sleep(.fromMilliseconds(200), .awake);
+
+    const header_len = 10;
+    const total = header_len + H.payload_len;
+    const buf = try t.allocator.alloc(u8, total);
+    defer t.allocator.free(buf);
+
+    var pos: usize = 0;
+    var waits: usize = 0;
+    while (pos < total) {
+        const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                // nothing more is coming if the write already failed
+                if (H.write_done.load(.acquire) or waits == 250) break;
+                waits += 1;
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0) break;
+        pos += n;
+        waits = 0;
+    }
+
+    try t.expectEqual(false, H.write_failed.load(.acquire));
+    try t.expectEqual(total, pos);
+    try t.expectEqual(0x81, buf[0]);
+    try t.expectEqual(127, buf[1]);
+    try t.expectEqual(H.payload_len, std.mem.readInt(u64, buf[2..10], .big));
+    for (buf[header_len..], 0..) |b, i| {
+        if (b != H.payloadByte(i)) {
+            std.debug.print("payload mismatch at {d}\n", .{i});
+            return error.PayloadMismatch;
+        }
+    }
+}
+
+// With config.timeout.write, a write to a client that stopped reading fails
+// instead of holding the thread forever, and the connection is closed (part
+// of a frame may have been sent).
+test "httpz: websocket write timeout" {
+    const H = WriteTimeoutHandler;
+    H.reset();
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6990),
+        .timeout = .{ .write = 1 },
+    }, H{});
+    var router = try server.router(.{});
+    router.get("/ws", H.upgrade, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const stream = testStream(6990);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("GET /ws HTTP/1.1\r\nContent-Length: 0\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\nconnection: upgrade\r\nsec-websocket-key: a-secret-key\r\n\r\n");
+    var res = testReadHeader(stream);
+    defer res.deinit();
+    try t.expectEqual(101, res.status);
+
+    // and then never read
+    try w.writeAll(&websocket.frameText("big"));
+    try H.waitForWrite(10_000);
+
+    try t.expectEqual(error.Timeout, H.write_error.?);
+    try t.expectEqual(true, H.closed_after_error);
+
+    // the server closed its end: everything that was sent, then EOF
+    try H.readUntilClosed(stream);
+}
+
+// A response to a client that stopped reading must not tie up the only pool
+// thread forever: once the write times out, other requests get served.
+test "httpz: http write timeout frees the thread" {
+    const H = WriteTimeoutHandler;
+    H.reset();
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6989),
+        .timeout = .{ .write = 1 },
+        .thread_pool = .{ .count = 1 },
+        .workers = .{ .count = 1 },
+    }, H{});
+    var router = try server.router(.{});
+    router.get("/big", H.big, .{});
+    router.get("/small", H.small, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const slow = testStream(6989);
+    defer slow.close(t.io);
+    var slow_writer = slow.writer(t.io, &.{});
+    try slow_writer.interface.writeAll("GET /big HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+    // and then never read
+
+    while (H.big_started.load(.acquire) == false) {
+        try t.io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    const stream = testStream(6989);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    try writer.interface.writeAll("GET /small HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+
+    // allow for the 1s write timeout, but not forever
+    const expected = "HTTP/1.1 200 \r\nContent-Length: 5\r\n\r\nsmall";
+    var buf: [100]u8 = undefined;
+    var pos: usize = 0;
+    var waits: usize = 0;
+    while (pos < expected.len) {
+        const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                waits += 1;
+                // 20ms read timeout
+                if (waits == 250) return error.SmallRequestNotServed;
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0) return error.Closed;
+        pos += n;
+    }
+    try t.expectString(expected, buf[0..pos]);
+
+    // and the slow connection was closed
+    try H.readUntilClosed(slow);
+}
+
+const WriteTimeoutHandler = struct {
+    const payload_len = 32 * 1024 * 1024;
+    var write_done: std.atomic.Value(bool) = .init(false);
+    var big_started: std.atomic.Value(bool) = .init(false);
+    var write_error: ?anyerror = null;
+    var closed_after_error = false;
+
+    fn reset() void {
+        write_done.store(false, .release);
+        big_started.store(false, .release);
+        write_error = null;
+        closed_after_error = false;
+    }
+
+    fn waitForWrite(timeout_ms: usize) !void {
+        var waited: usize = 0;
+        while (write_done.load(.acquire) == false) : (waited += 10) {
+            if (waited >= timeout_ms) return error.WriteNeverFinished;
+            try t.io.sleep(.fromMilliseconds(10), .awake);
+        }
+    }
+
+    // reads (and discards) until EOF
+    fn readUntilClosed(stream: Io.net.Stream) !void {
+        var buf: [65536]u8 = undefined;
+        var waits: usize = 0;
+        while (true) {
+            const n = posix.read(stream.socket.handle, &buf) catch |err| switch (err) {
+                error.WouldBlock => {
+                    waits += 1;
+                    if (waits == 250) return error.NotClosed;
+                    continue;
+                },
+                error.ConnectionResetByPeer => return,
+                else => return err,
+            };
+            if (n == 0) return;
+            waits = 0;
+        }
+    }
+
+    pub fn big(_: WriteTimeoutHandler, _: *Request, res: *Response) !void {
+        big_started.store(true, .release);
+        const body = try res.arena.alloc(u8, payload_len);
+        @memset(body, 'b');
+        res.body = body;
+    }
+
+    pub fn small(_: WriteTimeoutHandler, _: *Request, res: *Response) !void {
+        res.body = "small";
+    }
+
+    pub const WebsocketHandler = struct {
+        conn: *websocket.Conn,
+
+        pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+            return .{ .conn = conn };
+        }
+
+        pub fn clientMessage(self: *WebsocketHandler, _: []const u8) !void {
+            defer write_done.store(true, .release);
+            const payload = try t.allocator.alloc(u8, payload_len);
+            defer t.allocator.free(payload);
+            @memset(payload, 'w');
+
+            self.conn.write(payload) catch |err| {
+                write_error = err;
+                closed_after_error = self.conn.isClosed();
+                return;
+            };
+        }
+    };
+
+    pub fn upgrade(_: WriteTimeoutHandler, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
+    }
+};
+
+const SlowReaderWebsocketHandler = struct {
+    // well past the default loopback send + receive buffers combined
+    const payload_len = 32 * 1024 * 1024;
+    var write_done: std.atomic.Value(bool) = .init(false);
+    var write_failed: std.atomic.Value(bool) = .init(false);
+
+    fn payloadByte(i: usize) u8 {
+        return @intCast(i % 251);
+    }
+
+    pub const WebsocketHandler = struct {
+        conn: *websocket.Conn,
+
+        pub fn init(conn: *websocket.Conn, _: void) !WebsocketHandler {
+            return .{ .conn = conn };
+        }
+
+        pub fn clientMessage(self: *WebsocketHandler, _: []const u8) !void {
+            defer write_done.store(true, .release);
+            const payload = try t.allocator.alloc(u8, payload_len);
+            defer t.allocator.free(payload);
+            for (payload, 0..) |*b, i| b.* = payloadByte(i);
+
+            self.conn.write(payload) catch |err| {
+                std.debug.print("websocket write failed: {}\n", .{err});
+                write_failed.store(true, .release);
+            };
+        }
+    };
+
+    pub fn upgrade(_: SlowReaderWebsocketHandler, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
+    }
+};
+
+const ShutdownWebsocketHandler = struct {
+    var in_message: std.atomic.Value(bool) = .init(false);
+    var may_finish: std.atomic.Value(bool) = .init(false);
+    var closed: std.atomic.Value(bool) = .init(false);
+    var closed_during_message: std.atomic.Value(bool) = .init(false);
+
+    pub const WebsocketHandler = struct {
+        pub fn init(_: *websocket.Conn, _: void) !WebsocketHandler {
+            return .{};
+        }
+
+        pub fn clientMessage(_: *WebsocketHandler, _: []const u8) !void {
+            in_message.store(true, .release);
+            defer in_message.store(false, .release);
+            while (may_finish.load(.acquire) == false) {
+                try t.io.sleep(.fromMilliseconds(5), .awake);
+            }
+        }
+
+        pub fn close(_: *WebsocketHandler) void {
+            if (in_message.load(.acquire)) {
+                closed_during_message.store(true, .release);
+            }
+            closed.store(true, .release);
+        }
+    };
+
+    pub fn upgrade(_: ShutdownWebsocketHandler, req: *Request, res: *Response) !void {
+        if (try upgradeWebsocket(WebsocketHandler, req, res, {}) == false) {
+            res.status = 500;
+        }
+    }
+};
+
+// Closing a socket removes it from epoll only when no other copy of it is open. A process forked from the server (a handler that
+// starts a child) holds a copy of every open socket until it execs. The server must therefore take a connection out of epoll itself
+// before it closes it: otherwise the registration outlives the connection, and its event points at the freed Conn.
+// `dup` stands in for the forked copy. Covers the parse-error path and the keepalive timeout sweep, on one server.
+test "httpz: a closed connection leaves epoll while another copy of its socket is open" {
+    const H = HeldSocketHandler;
+    H.held.store(-1, .release);
+
+    // The 1s keepalive doesn't affect the parse-error case: its second request arrives right after the first response.
+    var server = try Server(H).init(t.io, t.allocator, .{ .address = .localhost(6995), .timeout = .{ .keepalive = 1 } }, H{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    var buf: [200]u8 = undefined;
+
+    // closed on a parse error
+    {
+        const stream = testStream(6995);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        _ = testReadAll(stream, &buf);
+        try t.expectEqual(true, H.held.load(.acquire) >= 0);
+
+        // The second request on the same connection does not parse: the server answers 400 and closes its side.
+        try writer.interface.writeAll("TEA HTTP/1.1\r\n\r\n");
+        try t.expectString("HTTP/1.1 400 \r\nConnection: Close\r\nContent-Length: 15\r\n\r\nInvalid Request", testReadAll(stream, &buf));
+
+        // The client hangs up. If the registration is still in epoll, the event for it names a connection that no longer exists.
+        stream.close(t.io);
+        try t.io.sleep(.fromMilliseconds(200), .awake);
+        posix.close(H.held.swap(-1, .acq_rel));
+    }
+
+    // closed by the keepalive timeout sweep
+    {
+        const stream = testStream(6995);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        _ = testReadAll(stream, &buf);
+        try t.expectEqual(true, H.held.load(.acquire) >= 0);
+
+        // The connection idles past its keepalive timeout and the server closes its side, then the client hangs up.
+        try t.io.sleep(.fromMilliseconds(3500), .awake);
+        stream.close(t.io);
+        try t.io.sleep(.fromMilliseconds(200), .awake);
+        posix.close(H.held.swap(-1, .acq_rel));
+    }
+}
+
+const HeldSocketHandler = struct {
+    var held: std.atomic.Value(posix.fd_t) = .init(-1);
+
+    pub fn handle(_: HeldSocketHandler, _: *Request, res: *Response) void {
+        held.store(std.c.dup(res.conn.stream.socket.handle), .release);
+        res.status = 200;
+    }
+};
+
+test "httpz: request timeout resets pooled parser state" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+
+    // Force the next client to reuse the timed-out client's HTTPConn.
+    var server = try Server(void).init(t.io, t.allocator, .{
+        .address = .localhost(6996),
+        .workers = .{ .count = 1, .min_conn = 1, .max_conn = 1 },
+        .thread_pool = .{ .count = 1 },
+        .timeout = .{ .request = 1, .keepalive = 1 },
+    }, {});
+    var router = try server.router(.{});
+    router.post("/echo", TestDummyHandler.echoBody, .{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    const timeout = std.mem.toBytes(posix.timeval{ .sec = 3, .usec = 0 });
+    for ([_][]const u8{
+        "GET /old HTTP/1.1\r\nHost: old\r\n",
+        "POST /echo HTTP/1.1\r\nContent-Length: 8\r\n\r\nab",
+    }) |partial| {
+        {
+            const stream = testStream(6996);
+            defer stream.close(t.io);
+            try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+            var writer = stream.writer(t.io, &.{});
+            try writer.interface.writeAll(partial);
+
+            // Wait for the server's timeout close, rather than relying on a sleep.
+            var byte: [1]u8 = undefined;
+            try t.expectEqual(0, try posix.read(stream.socket.handle, &byte));
+        }
+
+        const stream = testStream(6996);
+        defer stream.close(t.io);
+        try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("POST /echo HTTP/1.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nfresh");
+
+        var res = testReadParsed(stream);
+        defer res.deinit();
+        try t.expectEqual(200, res.status);
+        try t.expectString("fresh", res.body);
+    }
+}
+
+// https://github.com/karlseguin/http.zig/issues/233
+test "httpz: event loop does not spin while a handler runs" {
+    if (comptime blockingMode()) return error.SkipZigTest;
+
+    const H = ParkedHandler;
+    var server = try Server(H).init(t.io, t.allocator, .{ .address = .localhost(6997) }, H{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        H.release();
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    var buf: [1024]u8 = undefined;
+
+    // The client gives up (closes) while the handler is still running, as a
+    // reverse proxy does when an upstream request times out.
+    {
+        H.reset();
+        const stream = testStream(6997);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("GET /park HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        try H.waitParked();
+
+        stream.close(t.io);
+        try expectIdleCpu("client closed");
+
+        H.release();
+        try H.waitDone();
+    }
+
+    // The client sends a second (pipelined) request while the first one is
+    // still being handled.
+    {
+        H.reset();
+        const stream = testStream(6997);
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll("GET /park HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        try H.waitParked();
+
+        try writer.interface.writeAll("GET /fast HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+        try expectIdleCpu("pipelined request");
+
+        H.release();
+        try H.waitDone();
+
+        // The first response must arrive. What follows depends on the server's
+        // policy: the pipelined request is answered, or the connection is
+        // closed. Either way, it must not hang.
+        const timeout = std.mem.toBytes(posix.timeval{ .sec = 2, .usec = 0 });
+        try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const n = posix.read(stream.socket.handle, buf[pos..]) catch |err| switch (err) {
+                error.ConnectionResetByPeer => break,
+                error.WouldBlock => return error.ConnectionHung,
+                else => return err,
+            };
+            if (n == 0) break;
+            pos += n;
+            if (std.mem.endsWith(u8, buf[0..pos], "fast")) break;
+        }
+        const data = buf[0..pos];
+        try t.expectEqual(true, std.mem.startsWith(u8, data, "HTTP/1.1 200 \r\n"));
+        try t.expectEqual(true, std.mem.indexOf(u8, data, "parked") != null);
+        std.debug.print("\n  pipelined request answered: {}\n", .{std.mem.indexOf(u8, data, "fast") != null});
+    }
+}
+
+// Process-wide CPU time over a window in which the only thing the server has to
+// do is wait. The other test servers are idle, as is this thread (sleeping).
+fn expectIdleCpu(label: []const u8) !void {
+    const window_ms = 500;
+    const start = cpuMicros();
+    try t.io.sleep(.fromMilliseconds(window_ms), .awake);
+    const used_ms = @divTrunc(cpuMicros() - start, 1000);
+    std.debug.print("\n  {s}: {d}ms CPU over {d}ms\n", .{ label, used_ms, window_ms });
+    if (used_ms > window_ms / 4) return error.EventLoopSpinning;
+}
+
+fn cpuMicros() i64 {
+    const ru = std.posix.getrusage(std.posix.rusage.SELF);
+    return (ru.utime.sec + ru.stime.sec) * 1_000_000 + ru.utime.usec + ru.stime.usec;
+}
+
+const ParkedHandler = struct {
+    var parked: std.atomic.Value(bool) = .init(false);
+    var may_finish: std.atomic.Value(bool) = .init(false);
+    var done: std.atomic.Value(bool) = .init(false);
+
+    fn reset() void {
+        parked.store(false, .release);
+        may_finish.store(false, .release);
+        done.store(false, .release);
+    }
+
+    fn release() void {
+        may_finish.store(true, .release);
+    }
+
+    fn waitParked() !void {
+        return waitFor(&parked);
+    }
+
+    fn waitDone() !void {
+        return waitFor(&done);
+    }
+
+    fn waitFor(flag: *std.atomic.Value(bool)) !void {
+        var i: usize = 0;
+        while (flag.load(.acquire) == false) : (i += 1) {
+            if (i == 400) return error.Timeout;
+            try t.io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+
+    pub fn handle(_: ParkedHandler, req: *Request, res: *Response) void {
+        if (std.mem.eql(u8, req.url.path, "/fast")) {
+            res.body = "fast";
+            return;
+        }
+        parked.store(true, .release);
+        while (may_finish.load(.acquire) == false) {
+            t.io.sleep(.fromMilliseconds(5), .awake) catch unreachable;
+        }
+        res.body = "parked";
+        done.store(true, .release);
     }
 };
 
