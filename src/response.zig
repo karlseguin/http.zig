@@ -47,6 +47,11 @@ pub const Response = struct {
     // whether or not we're in chunk transfer mode
     chunked: bool,
 
+    // whether this is the response to a HEAD request. The headers are written
+    // as for any other request (including the Content-Length of the body), but
+    // the body itself (or any chunk) is not.
+    head: bool,
+
     // when false, the Connection: Close header is sent. This should not be set
     // directly, rather set req.keepalive = false.
     keepalive: bool,
@@ -70,6 +75,7 @@ pub const Response = struct {
             .arena = arena,
             .buffer = .init(arena),
             .chunked = false,
+            .head = false,
             .written = false,
             .keepalive = true,
             .content_type = null,
@@ -151,6 +157,10 @@ pub const Response = struct {
             try self.writeHeader();
         }
 
+        if (self.head) {
+            return;
+        }
+
         // enough for a 1TB chunk
         var buf: [16]u8 = undefined;
         buf[0] = '\r';
@@ -195,10 +205,15 @@ pub const Response = struct {
             // If the response was chunked, then we've already written the header
             // the connection is already in blocking mode, but the trailing chunk
             // hasn't bene written yet. We'll write that now, and that's it.
-            return conn.writeAll("\r\n0\r\n\r\n");
+            // For HEAD, no chunk was written, so the header only needs the
+            // blank line that chunk() would otherwise have prepended.
+            return conn.writeAll(if (self.head) "\r\n" else "\r\n0\r\n\r\n");
         }
 
         const header_buf = try self.prepareHeader();
+        if (self.head) {
+            return conn.writeAll(header_buf);
+        }
 
         const buffered = self.buffer.writer.buffered();
         const body = if (buffered.len > 0) buffered else self.body;

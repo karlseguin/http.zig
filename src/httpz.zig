@@ -537,6 +537,7 @@ pub fn Server(comptime H: type) type {
             const allocator = fb.allocator();
             var req = Request.init(allocator, conn);
             var res = Response.init(allocator, conn);
+            res.head = req.method == .HEAD;
 
             defer std.debug.assert(res.written == true);
 
@@ -853,6 +854,8 @@ test "tests:beforeAll" {
         router.get("/test/streamsync", TestDummyHandler.eventStreamSync, .{});
         router.get("/test/req_reader", TestDummyHandler.reqReader, .{});
         router.get("/test/chunked", TestDummyHandler.chunked, .{});
+        router.head("/test/chunked", TestDummyHandler.chunked, .{});
+        router.head("/fail", TestDummyHandler.fail, .{});
         router.get("/test/route_data", TestDummyHandler.routeData, .{ .data = &TestDummyHandler.RouteData{ .power = 12345 } });
         router.all("/test/cors", TestDummyHandler.jsonRes, .{ .middlewares = cors });
         router.all("/test/middlewares", TestDummyHandler.middlewares, .{ .middlewares = middlewares });
@@ -2077,6 +2080,64 @@ test "httpz: no route" {
     try t.expectString("HTTP/1.1 404 \r\nContent-Length: 9\r\n\r\nNot Found", testReadAll(stream, &buf));
 }
 
+test "httpz: HEAD no route sends no body" {
+    const stream = testStream(5992);
+    defer stream.close(t.io);
+
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("HEAD / HTTP/1.1\r\n\r\n");
+    try w.flush();
+
+    var buf: [100]u8 = undefined;
+    try t.expectString("HTTP/1.1 404 \r\nContent-Length: 9\r\n\r\n", testReadAll(stream, &buf));
+}
+
+test "httpz: HEAD unhandled exception sends no body" {
+    std.testing.log_level = .err;
+    defer std.testing.log_level = .warn;
+
+    const stream = testStream(5992);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("HEAD /fail HTTP/1.1\r\n\r\n");
+    try w.flush();
+
+    var buf: [150]u8 = undefined;
+    try t.expectString("HTTP/1.1 500 \r\nContent-Length: 21\r\n\r\n", testReadAll(stream, &buf));
+}
+
+test "httpz: HEAD chunked sends no chunks" {
+    const stream = testStream(5992);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+    try w.writeAll("HEAD /test/chunked HTTP/1.1\r\n\r\n");
+    try w.flush();
+
+    var buf: [1000]u8 = undefined;
+    try t.expectString("HTTP/1.1 200 \r\nOver: 9000!\r\nTransfer-Encoding: chunked\r\n\r\n", testReadAll(stream, &buf));
+}
+
+test "httpz: HEAD then GET on a keepalive connection" {
+    const stream = testStream(5992);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+
+    // a client reading a HEAD response stops after the headers, so anything
+    // else would be read as the start of the next response
+    try w.writeAll("HEAD / HTTP/1.1\r\n\r\n");
+    try w.flush();
+    var buf: [200]u8 = undefined;
+    try t.expectString("HTTP/1.1 404 \r\nContent-Length: 9\r\n\r\n", testReadAll(stream, &buf));
+
+    try w.writeAll("GET /test/query?fav=tea HTTP/1.1\r\n\r\n");
+    try w.flush();
+    try t.expectString("HTTP/1.1 200 \r\nContent-Length: 3\r\n\r\ntea", testReadAll(stream, &buf));
+}
+
 test "httpz: no route with custom notFound handler" {
     const stream = testStream(5993);
     defer stream.close(t.io);
@@ -2254,7 +2315,7 @@ test "httpz: route-specific dispatcher" {
     try w.flush();
 
     var buf: [200]u8 = undefined;
-    try t.expectString("HTTP/1.1 200 \r\ndispatcher: test-dispatcher-1\r\nContent-Length: 6\r\n\r\naction", testReadAll(stream, &buf));
+    try t.expectString("HTTP/1.1 200 \r\ndispatcher: test-dispatcher-1\r\nContent-Length: 6\r\n\r\n", testReadAll(stream, &buf));
 }
 
 test "httpz: middlewares" {
@@ -2572,7 +2633,9 @@ test "httpz: router groups" {
         var res = testReadParsed(stream);
         defer res.deinit();
 
-        try res.expectJson(.{ .state = 20, .method = "HEAD", .path = "/debug/ping" });
+        // HEAD: the headers of the echo (including its Content-Length), but no body
+        try t.expectString("", res.body);
+        try t.expectEqual(true, res.headers.get("Content-Length") != null);
         try t.expectString("test-dispatcher-3", res.headers.get("dispatcher").?);
     }
 
