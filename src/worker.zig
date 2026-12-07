@@ -2141,7 +2141,7 @@ fn writeError(socket: posix.socket_t, comptime status: u16, comptime msg: []cons
     const response = std.fmt.comptimePrint("HTTP/1.1 {d} \r\nConnection: Close\r\nContent-Length: {d}\r\n\r\n{s}", .{ status, msg.len, msg });
 
     var i: usize = 0;
-    while (i < msg.len) {
+    while (i < response.len) {
         i += try posix.write(socket, response[i..]);
     }
 }
