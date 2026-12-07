@@ -9,7 +9,7 @@
             .hash = "metrics-0.0.0-W7G4eGWhAQC-C6tpIW3uxJp-vl6rLyfJvoqJRLzF1SuS",
         },
         .websocket = .{
-            .url = "https://pkg.hexops.org/pkg/thirdparty/emidoots-websocket.zig/33b2a7f050ef40c7d3221c4347319c0878920140.tar.gz",
+            .url = "https://github.com/karlseguin/websocket.zig/archive/224275939323e5f777cda0a14a745eb748e1632c.tar.gz",
             .hash = "websocket-0.1.0-ZPISdY9ABQC2nV1RZSVo2VgWEs5cKPfZSXjTAx1SBihc",
         },
         // .websocket = .{ .path = "../websocket.zig" },
