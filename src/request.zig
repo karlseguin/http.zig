@@ -1088,6 +1088,7 @@ pub const State = struct {
         switch (name.len) {
             4 => if (std.mem.eql(u8, name, "host")) {
                 if (self.has_host) return error.InvalidHost;
+                if (value.len > 0 and !isValidAuthority(value)) return error.InvalidHost;
                 self.has_host = true;
             },
             14 => if (std.mem.eql(u8, name, "content-length")) {
@@ -1875,6 +1876,19 @@ test "request: invalid host" {
     defer t.reset();
     try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", .{});
     try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: m\xc3\xbcnchen.de\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a b\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: user@host\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: :8080\r\n\r\n", .{});
+
+    {
+        var r = try testParse("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", .{});
+        try t.expectString("[::1]:8080", r.header("host").?);
+    }
+    {
+        var r = try testParse("OPTIONS * HTTP/1.1\r\nHost:\r\n\r\n", .{});
+        try t.expectString("", r.header("host").?);
+    }
 }
 
 test "request: body chunked" {
