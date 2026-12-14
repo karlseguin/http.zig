@@ -1474,6 +1474,10 @@ const allowedHeaderValueByte = blk: {
     for ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_ :;.,/\"'?!(){}[]@<>=-+*#$&`|~^%\t\\") |b| {
         v[b] = true;
     }
+    // RFC 9110 section 5.5: field-vchar allows obs-text (%x80-FF) as opaque data.
+    for (0x80..0x100) |b| {
+        v[b] = true;
+    }
     break :blk v;
 };
 
@@ -1529,14 +1533,14 @@ test "atoi" {
 }
 
 test "allowedHeaderValueByte" {
-    var all = std.mem.zeroes([255]bool);
+    var all = std.mem.zeroes([256]bool);
     for ('a'..('z' + 1)) |b| all[b] = true;
     for ('A'..('Z' + 1)) |b| all[b] = true;
     for ('0'..('9' + 1)) |b| all[b] = true;
     for ([_]u8{ '_', ' ', ',', ':', ';', '.', ',', '\\', '/', '"', '\'', '?', '!', '(', ')', '{', '}', '[', ']', '@', '<', '>', '=', '-', '+', '*', '#', '$', '&', '`', '|', '~', '^', '%', '\t' }) |b| {
         all[b] = true;
     }
-    for (128..255) |b| all[b] = false;
+    for (0x80..0x100) |b| all[b] = true;
 
     for (all, 0..) |allowed, b| {
         try t.expectEqual(allowed, allowedHeaderValueByte[@intCast(b)]);
@@ -1738,6 +1742,19 @@ test "request: parse headers" {
         try t.expectString("both", r.header("b").?);
         try t.expectString("no-trim", r.header("c").?);
         try t.expectString("", r.header("d").?);
+    }
+
+    {
+        // RFC 9110 section 5.5: obs-text (%x80-FF) is valid in field values.
+        var r = try testParse("GET / HTTP/1.1\r\nCF-IPCity: M\xc3\xbcnchen\r\nX-Obs: \x80\xff\r\n\r\n", .{});
+        try t.expectString("M\xc3\xbcnchen", r.header("cf-ipcity").?);
+        try t.expectString("\x80\xff", r.header("x-obs").?);
+    }
+
+    {
+        try expectParseError(error.InvalidHeaderLine, "GET / HTTP/1.1\r\nX-Bad: a\x00b\r\n\r\n", .{});
+        try expectParseError(error.InvalidHeaderLine, "GET / HTTP/1.1\r\nX-Bad: a\x1fb\r\n\r\n", .{});
+        try expectParseError(error.InvalidHeaderLine, "GET / HTTP/1.1\r\nX-Bad: a\x7fb\r\n\r\n", .{});
     }
 }
 
