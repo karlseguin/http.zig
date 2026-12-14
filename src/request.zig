@@ -1088,6 +1088,7 @@ pub const State = struct {
         switch (name.len) {
             4 => if (std.mem.eql(u8, name, "host")) {
                 if (self.has_host) return error.InvalidHost;
+                if (value.len > 0 and !isValidAuthority(value)) return error.InvalidHost;
                 self.has_host = true;
             },
             14 => if (std.mem.eql(u8, name, "content-length")) {
@@ -1474,6 +1475,10 @@ const allowedHeaderValueByte = blk: {
     for ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_ :;.,/\"'?!(){}[]@<>=-+*#$&`|~^%\t\\") |b| {
         v[b] = true;
     }
+    // RFC 9110 section 5.5: field-vchar allows obs-text (%x80-FF) as opaque data.
+    for (0x80..0x100) |b| {
+        v[b] = true;
+    }
     break :blk v;
 };
 
@@ -1529,14 +1534,14 @@ test "atoi" {
 }
 
 test "allowedHeaderValueByte" {
-    var all = std.mem.zeroes([255]bool);
+    var all = std.mem.zeroes([256]bool);
     for ('a'..('z' + 1)) |b| all[b] = true;
     for ('A'..('Z' + 1)) |b| all[b] = true;
     for ('0'..('9' + 1)) |b| all[b] = true;
     for ([_]u8{ '_', ' ', ',', ':', ';', '.', ',', '\\', '/', '"', '\'', '?', '!', '(', ')', '{', '}', '[', ']', '@', '<', '>', '=', '-', '+', '*', '#', '$', '&', '`', '|', '~', '^', '%', '\t' }) |b| {
         all[b] = true;
     }
-    for (128..255) |b| all[b] = false;
+    for (0x80..0x100) |b| all[b] = true;
 
     for (all, 0..) |allowed, b| {
         try t.expectEqual(allowed, allowedHeaderValueByte[@intCast(b)]);
@@ -1739,6 +1744,19 @@ test "request: parse headers" {
         try t.expectString("no-trim", r.header("c").?);
         try t.expectString("", r.header("d").?);
     }
+
+    {
+        // RFC 9110 section 5.5: obs-text (%x80-FF) is valid in field values.
+        var r = try testParse("GET / HTTP/1.1\r\nCF-IPCity: M\xc3\xbcnchen\r\nX-Obs: \x80\xff\r\n\r\n", .{});
+        try t.expectString("M\xc3\xbcnchen", r.header("cf-ipcity").?);
+        try t.expectString("\x80\xff", r.header("x-obs").?);
+    }
+
+    {
+        try expectParseError(error.InvalidHeaderLine, "GET / HTTP/1.1\r\nX-Bad: a\x00b\r\n\r\n", .{});
+        try expectParseError(error.InvalidHeaderLine, "GET / HTTP/1.1\r\nX-Bad: a\x1fb\r\n\r\n", .{});
+        try expectParseError(error.InvalidHeaderLine, "GET / HTTP/1.1\r\nX-Bad: a\x7fb\r\n\r\n", .{});
+    }
 }
 
 test "request: canKeepAlive" {
@@ -1858,6 +1876,19 @@ test "request: invalid host" {
     defer t.reset();
     try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", .{});
     try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: m\xc3\xbcnchen.de\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: a b\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: user@host\r\n\r\n", .{});
+    try expectParseError(error.InvalidHost, "GET / HTTP/1.1\r\nHost: :8080\r\n\r\n", .{});
+
+    {
+        var r = try testParse("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", .{});
+        try t.expectString("[::1]:8080", r.header("host").?);
+    }
+    {
+        var r = try testParse("OPTIONS * HTTP/1.1\r\nHost:\r\n\r\n", .{});
+        try t.expectString("", r.header("host").?);
+    }
 }
 
 test "request: body chunked" {
