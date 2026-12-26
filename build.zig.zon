@@ -9,8 +9,8 @@
             .hash = "metrics-0.0.0-W7G4eIegAQD4XxA9Co7Atbw59u_2zvxYf406AZuoAHPM",
         },
         .websocket = .{
-            .url = "https://github.com/karlseguin/websocket.zig/archive/b70e733bc0d0ba0a98ff5fe5ef64d3017c85f369.tar.gz",
-            .hash = "websocket-0.1.0-ZPISdUoQBQC7zw1uSwbOEYdxZiTxNN4nf9RlWBsN0_Nd",
+            .url = "https://github.com/karlseguin/websocket.zig/archive/f5016e0085f7321326b9faf43292356191153f01.tar.gz",
+            .hash = "websocket-0.1.0-ZPISdWMVBQByhexMaoCN5jR548TL7MuHzfdfTrfi0LT-",
         },
         // .websocket = .{ .path = "../websocket.zig" },
     },
