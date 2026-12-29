@@ -114,8 +114,15 @@ pub const Request = struct {
     pub fn canKeepAlive(self: *const Request) bool {
         return switch (self.protocol) {
             http.Protocol.HTTP11 => {
-                if (self.headers.get("connection")) |conn| {
-                    return !std.mem.eql(u8, conn, "close");
+                // a list of case-insensitive options, which can span many headers
+                var values = self.headers.getAll("connection");
+                while (values.next()) |value| {
+                    var options = std.mem.splitScalar(u8, value, ',');
+                    while (options.next()) |option| {
+                        if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, option, " \t"), "close")) {
+                            return false;
+                        }
+                    }
                 }
                 return true;
             },
@@ -1776,6 +1783,32 @@ test "request: canKeepAlive" {
     {
         // explicitly not keepalive for 1.1
         var r = try testParse("GET / HTTP/1.1\r\nConnection: close\r\n\r\n", .{});
+        try t.expectEqual(false, r.canKeepAlive());
+    }
+}
+
+test "request: canKeepAlive with a connection header list" {
+    defer t.reset();
+    const cases = [_]struct { []const u8, bool }{
+        .{ "Close", false },
+        .{ "CLOSE", false },
+        .{ "close, TE", false },
+        .{ "TE,\tClose", false },
+        .{ "keep-alive", true },
+        .{ "Keep-Alive, Upgrade", true },
+        .{ "closed", true },
+        .{ "", true },
+    };
+    for (cases) |c| {
+        const value, const expected = c;
+        const input = try std.fmt.allocPrint(t.arena.allocator(), "GET / HTTP/1.1\r\nConnection: {s}\r\n\r\n", .{value});
+        var r = try testParse(input, .{});
+        try t.expectEqual(expected, r.canKeepAlive());
+    }
+
+    {
+        // the header can be repeated
+        var r = try testParse("GET / HTTP/1.1\r\nConnection: TE\r\nConnection: close\r\n\r\n", .{});
         try t.expectEqual(false, r.canKeepAlive());
     }
 }

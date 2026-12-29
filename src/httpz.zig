@@ -525,6 +525,9 @@ pub fn Server(comptime H: type) type {
         // because the response data must outlive the execution of this function
         // (and thus, in nonblocking, outlives this threadpool's execution unit).
         pub fn handleRequest(self: *Self, conn: *HTTPConn, thread_buf: []u8) void {
+            // On a keepalive connection, this is still set from the previous request
+            conn.handover = .unknown;
+
             const aa = conn.req_arena.allocator();
 
             var fba = FixedBufferAllocator.init(thread_buf);
@@ -2716,6 +2719,24 @@ test "httpz: keepalive" {
     try w.writeAll("GET /api/v2/users/123 HTTP/1.1\r\n\r\n");
     try w.flush();
     try t.expectString("HTTP/1.1 200 \r\nContent-Length: 19\r\n\r\nversion=v2,user=123", testReadAll(stream, &buf));
+}
+
+test "httpz: connection: close after a keepalive request" {
+    const stream = testStream(5993);
+    defer stream.close(t.io);
+
+    const timeout = std.mem.toBytes(posix.timeval{ .sec = 1, .usec = 0 });
+    try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+    var writer = stream.writer(t.io, &.{});
+
+    var buf: [200]u8 = undefined;
+    for ([_][]const u8{ "keep-alive", "close" }) |connection| {
+        try writer.interface.print("GET /api/v2/users/123 HTTP/1.1\r\nConnection: {s}\r\n\r\n", .{connection});
+        const n = try posix.read(stream.socket.handle, &buf);
+        try t.expectEqual(true, std.mem.endsWith(u8, buf[0..n], "version=v2,user=123"));
+    }
+    // closed by the server
+    try t.expectEqual(0, try posix.read(stream.socket.handle, &buf));
 }
 
 test "httpz: route data" {
