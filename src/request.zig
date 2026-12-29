@@ -465,7 +465,7 @@ pub const Request = struct {
 
             var value: []const u8 = undefined;
             if (fields[value_start] != '"') {
-                const value_end = std.mem.indexOfScalarPos(u8, fields, pos, ';') orelse fields.len;
+                const value_end = std.mem.indexOfScalarPos(u8, fields, value_start, ';') orelse fields.len;
                 pos = value_end;
                 value = fields[value_start..value_end];
             } else blk: {
@@ -475,7 +475,7 @@ pub const Request = struct {
                 while (pos < fields.len) {
                     switch (fields[pos]) {
                         '\\' => {
-                            if (pos == fields.len) {
+                            if (pos + 1 == fields.len) {
                                 return error.InvalidMultiPartEncoding;
                             }
                             // supposedly MSIE doesn't always escape \, so if the \ isn't escape
@@ -2239,6 +2239,13 @@ test "body: multiFormData valid" {
     }
 
     {
+        // semicolon before '=' after a valid attribute does not panic on unquoted value slice
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; name=ok; broken; x=1\r\n\r\n", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        const formData = try r.multiFormData();
+        try t.expectString("the-desc", formData.get("ok").?.value);
+    }
+
+    {
         // enforce limit
         var r = try testParse(buildRequest(&.{ "GET /something HTTP/1.1", "Content-Type: multipart/form-data; boundary=----99900AB" }, &.{ "------99900AB\r\n", "Content-Type: text/plain; charset=utf-8\r\n", "Content-Disposition: form-data; name=\"fie\\\" \\?l\\d\"\r\n\r\n", "Value - 1\r\n", "------99900AB\r\n", "Content-Disposition: form-data; filename=another; name=field2\r\n\r\n", "Value - 2\r\n", "------99900AB--\r\n" }), .{ .max_multiform_count = 1 });
 
@@ -2290,6 +2297,36 @@ test "body: multiFormData invalid" {
     {
         // missing missing newline x2
         var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; name=hello", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        try t.expectError(error.InvalidMultiPartEncoding, r.multiFormData());
+    }
+
+    {
+        // trailing backslash at end of quoted attribute value (regression for OOB read)
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; name=\"a\\\r\n\r\n", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        try t.expectError(error.InvalidMultiPartEncoding, r.multiFormData());
+    }
+
+    {
+        // lone trailing backslash in quoted attribute value
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; name=\"\\\r\n\r\n", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        try t.expectError(error.InvalidMultiPartEncoding, r.multiFormData());
+    }
+
+    {
+        // unclosed double backslash at end of quoted attribute value
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; name=\"a\\\\\r\n\r\n", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        try t.expectError(error.InvalidMultiPartEncoding, r.multiFormData());
+    }
+
+    {
+        // trailing backslash in quoted filename attribute
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; name=\"ok\"; filename=\"f\\\r\n\r\n", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        try t.expectError(error.InvalidMultiPartEncoding, r.multiFormData());
+    }
+
+    {
+        // semicolon before '=' in unquoted attribute (regression for value_start > value_end slice panic)
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", "Content-Disposition: form-data; a;name=1\r\n\r\n", "the-desc\r\n", "---90x--\r\n" }), .{ .max_multiform_count = 5 });
         try t.expectError(error.InvalidMultiPartEncoding, r.multiFormData());
     }
 }
