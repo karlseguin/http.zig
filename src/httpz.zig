@@ -582,6 +582,11 @@ pub fn Server(comptime H: type) type {
                 conn.handover = if (req.canKeepAlive() and conn.request_count < self._max_request_per_connection) .keepalive else .close;
             }
 
+            if (conn.handover == .close) {
+                // tell the client, else it might re-use the connection
+                res.keepalive = false;
+            }
+
             res.write() catch {
                 conn.handover = .close;
             };
@@ -2745,6 +2750,22 @@ test "httpz: keepalive with explicit write" {
     try w.writeAll("GET /write/123 HTTP/1.1\r\n\r\n");
     try w.flush();
     try t.expectString("HTTP/1.1 200 \r\nContent-Length: 46\r\n\r\n{\"state\":3,\"method\":\"GET\",\"path\":\"/write/123\"}", testReadAll(stream, &buf));
+}
+
+test "httpz: connection: close" {
+    // The response says so when the server is going to close the connection
+    for ([_][]const u8{
+        "GET /api/v2/users/9001 HTTP/1.1\r\nConnection: close\r\n\r\n",
+        "GET /api/v2/users/9001 HTTP/1.0\r\n\r\n",
+    }) |input| {
+        const stream = testStream(5993);
+        defer stream.close(t.io);
+        var writer = stream.writer(t.io, &.{});
+        try writer.interface.writeAll(input);
+
+        var buf: [200]u8 = undefined;
+        try t.expectString("HTTP/1.1 200 \r\nConnection: Close\r\nContent-Length: 20\r\n\r\nversion=v2,user=9001", testReadAll(stream, &buf));
+    }
 }
 
 test "httpz: request in chunks" {
