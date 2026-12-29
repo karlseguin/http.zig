@@ -318,33 +318,30 @@ pub const Request = struct {
         // Max boundary length is 70. Plus the two leading dashes (--)
         var boundary_buf: [72]u8 = undefined;
         const boundary = blk: {
-            const directive = content_type["multipart/form-data".len..];
-            for (directive, 0..) |b, i| loop: {
-                if (b != ' ' and b != ';') {
-                    if (std.ascii.startsWithIgnoreCase(directive[i..], "boundary=")) {
-                        const raw_boundary = directive["boundary=".len + i ..];
-                        if (raw_boundary.len > 0 and raw_boundary.len <= 70) {
-                            boundary_buf[0] = '-';
-                            boundary_buf[1] = '-';
-                            if (raw_boundary[0] == '"') {
-                                if (raw_boundary.len > 2 and raw_boundary[raw_boundary.len - 1] == '"') {
-                                    // it's really -2, since we need to strip out the two quotes
-                                    // but buf is already at + 2, so they cancel out.
-                                    const end = raw_boundary.len;
-                                    @memcpy(boundary_buf[2..end], raw_boundary[1 .. raw_boundary.len - 1]);
-                                    break :blk boundary_buf[0..end];
-                                }
-                            } else {
-                                const end = 2 + raw_boundary.len;
-                                @memcpy(boundary_buf[2..end], raw_boundary);
-                                break :blk boundary_buf[0..end];
-                            }
-                        }
-                    }
-                    // not valid, break out of the loop so we can return
-                    // an error.InvalidMultiPartFormDataHeader
-                    break :loop;
+            var params = content_type["multipart/form-data".len..];
+            while (true) {
+                params = std.mem.trimStart(u8, params, "; \t");
+                if (std.ascii.startsWithIgnoreCase(params, "boundary=") == false) {
+                    const sep = std.mem.indexOfScalar(u8, params, ';') orelse break;
+                    params = params[sep..];
+                    continue;
                 }
+
+                const value = params["boundary=".len..];
+                const raw_boundary = if (value.len > 0 and value[0] == '"')
+                    value[1 .. std.mem.indexOfScalarPos(u8, value, 1, '"') orelse break]
+                else
+                    std.mem.trimEnd(u8, value[0 .. std.mem.indexOfScalar(u8, value, ';') orelse value.len], " \t");
+
+                if (raw_boundary.len == 0 or raw_boundary.len > 70) {
+                    break;
+                }
+
+                const end = 2 + raw_boundary.len;
+                boundary_buf[0] = '-';
+                boundary_buf[1] = '-';
+                @memcpy(boundary_buf[2..end], raw_boundary);
+                break :blk boundary_buf[0..end];
             }
             return error.InvalidMultiPartFormDataHeader;
         };
@@ -364,8 +361,8 @@ pub const Request = struct {
         }
 
         while (entry_it.next()) |entry| {
-            // body ends with -- after a final boundary
-            if (entry.len == 4 and entry[0] == '-' and entry[1] == '-' and entry[2] == '\r' and entry[3] == '\n') {
+            // body ends with -- after a final boundary, the line terminator is optional
+            if (std.mem.eql(u8, entry, "--\r\n") or std.mem.eql(u8, entry, "--")) {
                 break;
             }
 
@@ -2275,6 +2272,56 @@ test "body: multiFormData valid" {
         const formData = try r.multiFormData();
         try t.expectEqual(1, formData.len);
         try t.expectString("Value - 1", formData.get("fie\" ?l\\d").?.value);
+    }
+}
+
+test "body: multiFormData boundary" {
+    defer t.reset();
+
+    const part = "Content-Disposition: form-data; name=\"description\"\r\n\r\nthe-desc\r\n";
+
+    // a missing semicolon, and other parameters before or after the boundary
+    for ([_][]const u8{
+        "Content-Type: multipart/form-data boundary=-90x",
+        "Content-Type: multipart/form-data; boundary=-90x; charset=utf-8",
+        "Content-Type: multipart/form-data; boundary=-90x ;charset=utf-8",
+        "Content-Type: multipart/form-data; boundary=\"-90x\"; charset=utf-8",
+        "Content-Type: multipart/form-data; charset=utf-8; boundary=-90x",
+        "Content-Type: multipart/form-data; charset=\"utf-8\"; Boundary=\"-90x\"",
+    }) |content_type| {
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", content_type }, &.{ "---90x\r\n", part, "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        const formData = try r.multiFormData();
+        try t.expectEqual(1, formData.len);
+        try t.expectString("the-desc", formData.get("description").?.value);
+    }
+
+    {
+        // the line terminator after the last boundary is optional
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=-90x" }, &.{ "---90x\r\n", part, "---90x--" }), .{ .max_multiform_count = 5 });
+        const formData = try r.multiFormData();
+        try t.expectEqual(1, formData.len);
+        try t.expectString("the-desc", formData.get("description").?.value);
+    }
+
+    {
+        // a boundary has at most 70 characters, not counting the quotes
+        const boundary: [70]u8 = @splat('b');
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", "Content-Type: multipart/form-data; boundary=\"" ++ boundary ++ "\"" }, &.{ "--" ++ boundary ++ "\r\n", part, "--" ++ boundary ++ "--\r\n" }), .{ .max_multiform_count = 5 });
+        const formData = try r.multiFormData();
+        try t.expectString("the-desc", formData.get("description").?.value);
+    }
+
+    for ([_][]const u8{
+        "Content-Type: multipart/form-data",
+        "Content-Type: multipart/form-data; charset=utf-8",
+        "Content-Type: multipart/form-data; boundary=",
+        "Content-Type: multipart/form-data; boundary=\"\"",
+        "Content-Type: multipart/form-data; boundary=; charset=utf-8",
+        "Content-Type: multipart/form-data; xboundary=-90x",
+        "Content-Type: multipart/form-data; boundary",
+    }) |content_type| {
+        var r = try testParse(buildRequest(&.{ "POST / HTTP/1.0", content_type }, &.{ "---90x\r\n", part, "---90x--\r\n" }), .{ .max_multiform_count = 5 });
+        try t.expectError(error.InvalidMultiPartFormDataHeader, r.multiFormData());
     }
 }
 
