@@ -157,7 +157,8 @@ pub const Response = struct {
             try self.writeHeader();
         }
 
-        if (self.head) {
+        // A zero-length chunk marks the end of the body, which write() sends.
+        if (self.head or data.len == 0) {
             return;
         }
 
@@ -689,6 +690,29 @@ test "response: multiple writers" {
     }
     try res.write();
     try ctx.expect("HTTP/1.1 200 \r\nContent-Length: 5010\r\n\r\n" ++ @as([5000]u8, @splat('a')) ++ @as([10]u8, @splat('z')));
+}
+
+test "response: empty chunk" {
+    // a zero-length chunk would end the response
+    var ctx = t.Context.init(.{});
+    defer ctx.deinit();
+
+    {
+        var res = ctx.response();
+        try res.chunk("hello");
+        try res.chunk("");
+        try res.chunk("world");
+        try res.write();
+        try ctx.expect("HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n");
+    }
+
+    {
+        // nothing but an empty chunk still sends the header
+        var res = ctx.response();
+        try res.chunk("");
+        try res.write();
+        try ctx.expect("HTTP/1.1 200 \r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    }
 }
 
 test "response: written" {
