@@ -84,7 +84,11 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
                 .OPTIONS => getRoute(DispatchableAction, &self._options, url, params),
                 .CONNECT => getRoute(DispatchableAction, &self._connect, url, params),
                 .OTHER => {
-                    const p = self._other.getPtr(method_string) orelse return null;
+                    const p = self._other.getPtr(method_string) orelse blk: {
+                        // TRACE isn't in httpz.Method, so it's parsed as OTHER
+                        if (!std.mem.eql(u8, method_string, "TRACE")) return null;
+                        break :blk &self._trace;
+                    };
                     return getRoute(DispatchableAction, p, url, params);
                 },
             };
@@ -587,6 +591,27 @@ test "route: static" {
             try t.expectEqual(null, router.route(.GET, "", url, &params));
         }
     }
+}
+
+test "route: trace" {
+    defer t.reset();
+
+    var params = try Params.init(t.arena.allocator(), 5);
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    router.trace("/trace", testRoute1, .{});
+    router.all("/all", testRoute2, .{});
+    router.method("TEA", "/tea", testRoute3, .{});
+
+    // TRACE isn't a httpz.Method, it's parsed as .OTHER
+    try t.expectEqual(&testRoute1, router.route(.OTHER, "TRACE", "/trace", &params).?.action);
+    try t.expectEqual(&testRoute2, router.route(.OTHER, "TRACE", "/all", &params).?.action);
+    try t.expectEqual(null, router.route(.OTHER, "TRACE", "/tea", &params));
+    try t.expectEqual(null, router.route(.OTHER, "TEA", "/trace", &params));
+    try t.expectEqual(&testRoute3, router.route(.OTHER, "TEA", "/tea", &params).?.action);
+
+    // can also be registered as a custom method
+    router.method("TRACE", "/custom", testRoute4, .{});
+    try t.expectEqual(&testRoute4, router.route(.OTHER, "TRACE", "/custom", &params).?.action);
 }
 
 test "route: params" {
