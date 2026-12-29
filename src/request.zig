@@ -525,6 +525,10 @@ pub const Request = struct {
             const self: *Reader = @alignCast(@fieldParentPtr("interface", io_r));
             const buf = limit.slice(try w.writableSliceGreedy(1));
             const n = self.read(buf) catch return error.ReadFailed;
+            if (n == 0 and buf.len > 0) {
+                // 0 only means "try again" to an Io.Reader
+                return error.EndOfStream;
+            }
             w.advance(n);
             return n;
         }
@@ -545,6 +549,10 @@ pub const Request = struct {
 
             const buf = if (into.len > unread) into[0..unread] else into;
             const n = try posix.read(self.socket, buf);
+            if (n == 0 and buf.len > 0) {
+                // the client closed the connection before sending the full body
+                return error.ConnectionClosed;
+            }
             self.unread_body.* = unread - n;
             return n;
         }
@@ -2442,6 +2450,65 @@ test "request: fuzz" {
             }
         }
     }
+}
+
+test "request: reader ends with the body" {
+    defer t.reset();
+
+    {
+        // body already in memory
+        var r = try testParse("POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello", .{});
+        var reader = try r.reader(100);
+        const body = try reader.interface.allocRemaining(t.arena.allocator(), .limited(100));
+        try t.expectString("hello", body);
+
+        var buf: [5]u8 = undefined;
+        try t.expectEqual(0, try reader.interface.readSliceShort(&buf));
+    }
+
+    {
+        // part of the body is still on the socket
+        var ctx = t.Context.init(.{ .request = .{ .lazy_read_size = 2 } });
+        defer ctx.deinit();
+        ctx.write("POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello");
+        try parseAll(&ctx);
+
+        var r = ctx.request();
+        try t.expectEqual(6, r.unread_body);
+        ctx.write(" world");
+
+        var reader = try r.reader(100);
+        const body = try reader.interface.allocRemaining(t.arena.allocator(), .limited(100));
+        try t.expectString("hello world", body);
+        try t.expectEqual(0, r.unread_body);
+    }
+}
+
+test "request: reader with a truncated body" {
+    // the client closes the connection before sending the full body
+    inline for (.{ true, false }) |use_interface| {
+        var ctx = t.Context.init(.{ .request = .{ .lazy_read_size = 2 } });
+        defer ctx.deinit();
+        ctx.write("POST / HTTP/1.1\r\nContent-Length: 11\r\n\r\nhello");
+        try parseAll(&ctx);
+
+        var r = ctx.request();
+        try posix.shutdown(ctx.client.socket.handle, .send);
+
+        var buf: [20]u8 = undefined;
+        var reader = try r.reader(100);
+        if (use_interface) {
+            try t.expectError(error.ReadFailed, reader.interface.readSliceShort(&buf));
+        } else {
+            try t.expectEqual(5, try reader.read(&buf));
+            try t.expectError(error.ConnectionClosed, reader.read(&buf));
+        }
+    }
+}
+
+fn parseAll(ctx: *t.Context) !void {
+    var reader = ctx.stream.reader(t.io, &.{});
+    while (try ctx.conn.req_state.parse(ctx.conn, &reader.interface) == false) {}
 }
 
 test "request: cookie" {
