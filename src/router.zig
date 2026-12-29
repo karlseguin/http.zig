@@ -231,6 +231,7 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
                     // includes it
                     if (route_part.action == null) {
                         route_part.action = da;
+                        route_part.param_names = try dupeNames(allocator, param_name_collector.items);
                     }
 
                     if (route_part.glob) |child| {
@@ -252,14 +253,7 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
                 }
             }
 
-            const param_name_count = param_name_collector.items.len;
-            if (param_name_count > 0) {
-                const param_names = try allocator.alloc([]const u8, param_name_count);
-                for (param_name_collector.items, 0..) |name, i| {
-                    param_names[i] = name;
-                }
-                route_part.param_names = param_names;
-            }
+            route_part.param_names = try dupeNames(allocator, param_name_collector.items);
 
             // if the route ended with a '*' (importantly, as opposed to a '*/') then
             // this is a "glob all" route will. Important, use "url" and not "normalized"
@@ -268,6 +262,11 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
             route_part.glob_all = path[path.len - 1] == '*';
 
             route_part.action = da;
+        }
+
+        fn dupeNames(allocator: Allocator, names: []const []const u8) !?[][]const u8 {
+            if (names.len == 0) return null;
+            return try allocator.dupe([]const u8, names);
         }
 
         fn mergeMiddleware(self: *Self, parent_middlewares: []const httpz.Middleware(Handler), config: RC) ![]const httpz.Middleware(Handler) {
@@ -475,6 +474,8 @@ fn getRoute(comptime A: type, root: *const Part(A), url: []const u8, params: *Pa
     var route_part = root;
 
     var glob_all: ?*const Part(A) = null;
+    // the number of parameters captured when we reached glob_all
+    var glob_all_params: usize = 0;
     var pos: usize = 0;
     while (pos < normalized.len) {
         const index = std.mem.indexOfScalarPos(u8, normalized, pos, '/') orelse normalized.len;
@@ -484,6 +485,7 @@ fn getRoute(comptime A: type, root: *const Part(A), url: []const u8, params: *Pa
         // nested, is the one we'll use in case there are no other matches.
         if (route_part.glob_all) {
             glob_all = route_part;
+            glob_all_params = params.len;
         }
 
         if (route_part.parts.getPtr(part)) |child| {
@@ -494,29 +496,38 @@ fn getRoute(comptime A: type, root: *const Part(A), url: []const u8, params: *Pa
         } else if (route_part.glob) |child| {
             route_part = child;
         } else {
-            params.len = 0;
-            if (glob_all) |fallback| {
-                return if (fallback.action) |*a| a else null;
-            }
-            return null;
+            return globAllRoute(A, glob_all, glob_all_params, params);
         }
         pos = index + 1; // +1 tos skip the slash on the next iteration
     }
 
     if (route_part.action) |*action| {
-        if (route_part.param_names) |names| {
-            params.addNames(names);
-        } else {
-            params.len = 0;
-        }
+        nameParams(A, route_part, params);
         return action;
     }
 
-    params.len = 0;
+    return globAllRoute(A, glob_all, glob_all_params, params);
+}
+
+fn globAllRoute(comptime A: type, glob_all: ?*const Part(A), param_count: usize, params: *Params) ?*const A {
+    // drop what was captured past the glob
+    params.len = param_count;
     if (glob_all) |fallback| {
-        return if (fallback.action) |*a| a else null;
+        if (fallback.action) |*action| {
+            nameParams(A, fallback, params);
+            return action;
+        }
     }
+    params.len = 0;
     return null;
+}
+
+fn nameParams(comptime A: type, route_part: *const Part(A), params: *Params) void {
+    if (route_part.param_names) |names| {
+        params.addNames(names);
+    } else {
+        params.len = 0;
+    }
 }
 
 const t = @import("t.zig");
@@ -699,6 +710,35 @@ test "route: glob" {
         try t.expectEqual(&testRoute4, router.route(.GET, "", "/users/other/test", &params).?.action);
         try t.expectEqual(0, params.len);
     }
+}
+
+test "route: glob with params" {
+    defer t.reset();
+
+    var params = try Params.init(t.arena.allocator(), 5);
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    router.get("/users/:id/*", testRoute1, .{});
+    router.get("/users/:id/files/:file/raw", testRoute2, .{});
+    router.get("/users/:id/*/:name/log", testRoute3, .{});
+
+    // The parameters of the glob route are available no matter how much the glob matches
+    for ([_][]const u8{ "/users/33", "/users/33/a", "/users/33/a/b", "/users/33/a/b/c/d" }) |url| {
+        params.reset();
+        try t.expectEqual(&testRoute1, router.route(.GET, "", url, &params).?.action);
+        try t.expectEqual(1, params.len);
+        try t.expectString("33", params.get("id").?);
+    }
+
+    params.reset();
+    try t.expectEqual(&testRoute2, router.route(.GET, "", "/users/33/files/x/raw", &params).?.action);
+    try t.expectEqual(2, params.len);
+    try t.expectString("33", params.get("id").?);
+    try t.expectString("x", params.get("file").?);
+
+    params.reset();
+    try t.expectEqual(&testRoute3, router.route(.GET, "", "/users/33/a/x/log", &params).?.action);
+    try t.expectEqual(2, params.len);
+    try t.expectString("x", params.get("name").?);
 }
 
 test "route: middlewares no global" {
