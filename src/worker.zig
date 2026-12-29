@@ -640,7 +640,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                                 }
 
                                 self.swapList(conn, .active);
-                                thread_pool.spawn(.{ self, now, conn });
+                                thread_pool.spawn(.{ self, conn });
                             },
                             .websocket => {
                                 if (conn.acquireProcessing() == false) {
@@ -649,7 +649,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                                     // See the processing field in Conn
                                     continue;
                                 }
-                                thread_pool.spawn(.{ self, now, conn });
+                                thread_pool.spawn(.{ self, conn });
                             },
                         },
                         .shutdown => return,
@@ -905,14 +905,14 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
         // Currently, for an HTTP connection, this is only called when we have a
         // full HTTP request ready to process. For an WebSocket packet, it's called
         // when we have data available - there may or may not be a full message ready
-        pub fn processData(self: *Self, now: u32, conn: *Conn(WSH), thread_buf: []u8) void {
+        pub fn processData(self: *Self, conn: *Conn(WSH), thread_buf: []u8) void {
             switch (conn.protocol) {
-                .http => |http_conn| self.processHTTPData(now, conn, thread_buf, http_conn),
+                .http => |http_conn| self.processHTTPData(conn, thread_buf, http_conn),
                 .websocket => |hc| self.processWebsocketData(conn, thread_buf, hc),
             }
         }
 
-        pub fn processHTTPData(self: *Self, now: u32, conn: *Conn(WSH), thread_buf: []u8, http_conn: *HTTPConn) void {
+        pub fn processHTTPData(self: *Self, conn: *Conn(WSH), thread_buf: []u8, http_conn: *HTTPConn) void {
             metrics.request();
             http_conn.request_count += 1;
             self.server.handleRequest(http_conn, thread_buf);
@@ -927,7 +927,7 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
 
             switch (handover) {
                 .keepalive => keepalive: {
-                    http_conn.timeout = now + self.timeout_keepalive;
+                    http_conn.timeout = timestamp(self.io) + self.timeout_keepalive;
                     self.swapToKeepalive(conn) catch |err| {
                         log.err("Failed to re-add a keepalive connection: {}", .{err});
                         metrics.internalError();
@@ -1026,11 +1026,16 @@ pub fn NonBlocking(comptime S: type, comptime WSH: type) type {
                 metrics.timeoutKeepalive(keepalive_count);
             }
 
-            if (request_timeout == null and keepalive_timeout == null) {
+            // A thread pool thread can put a connection in keepalive_list while
+            // we wait. That doesn't wake us up, so don't wait for longer than it
+            // takes such a connection to timeout.
+            const active_timeout: ?u32 = if (self.len > 0 and self.timeout_keepalive < MAX_TIMEOUT) now + self.timeout_keepalive else null;
+
+            if (request_timeout == null and keepalive_timeout == null and active_timeout == null) {
                 return .{ closed, null };
             }
 
-            const next = @min(request_timeout orelse MAX_TIMEOUT, keepalive_timeout orelse MAX_TIMEOUT);
+            const next = @min(request_timeout orelse MAX_TIMEOUT, keepalive_timeout orelse MAX_TIMEOUT, active_timeout orelse MAX_TIMEOUT);
             if (next < now) {
                 // can happen if a socket was just about to timeout when prepareToWait
                 // was called

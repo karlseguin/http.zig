@@ -1729,6 +1729,54 @@ test "httpz: request timeout resets pooled parser state" {
     }
 }
 
+// The keepalive timeout starts once the response is sent, however long the
+// handler took, and is enforced when nothing else happens on the server.
+test "httpz: keepalive timeout after a slow handler" {
+    const H = struct {
+        pub fn handle(_: @This(), _: *Request, res: *Response) void {
+            t.io.sleep(.fromMilliseconds(3500), .awake) catch unreachable;
+            res.body = "slow";
+        }
+    };
+
+    var server = try Server(H).init(t.io, t.allocator, .{
+        .address = .localhost(6003),
+        .workers = .{ .count = 1 },
+        .timeout = .{ .keepalive = 2 },
+    }, H{});
+    const thrd = try server.listenInNewThread();
+    defer {
+        server.stop();
+        thrd.join();
+        server.deinit();
+    }
+
+    // let the server go idle
+    try t.io.sleep(.fromMilliseconds(2500), .awake);
+
+    const stream = testStream(6003);
+    defer stream.close(t.io);
+    const timeout = std.mem.toBytes(posix.timeval{ .sec = 8, .usec = 0 });
+    try posix.setsockopt(stream.socket.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, &timeout);
+
+    var writer = stream.writer(t.io, &.{});
+    try writer.interface.writeAll("GET / HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
+
+    var buf: [200]u8 = undefined;
+    const n = try posix.read(stream.socket.handle, &buf);
+    try t.expectEqual(true, std.mem.endsWith(u8, buf[0..n], "slow"));
+
+    const start = std.Io.Timestamp.now(t.io, .awake).toMilliseconds();
+    try t.expectEqual(0, try posix.read(stream.socket.handle, &buf));
+    const elapsed = std.Io.Timestamp.now(t.io, .awake).toMilliseconds() - start;
+
+    // timeouts have a resolution of 1 second
+    if (elapsed < 900 or elapsed > 6000) {
+        std.debug.print("closed after {d}ms\n", .{elapsed});
+        return error.WrongKeepaliveTimeout;
+    }
+}
+
 // https://github.com/karlseguin/http.zig/issues/233
 test "httpz: event loop does not spin while a handler runs" {
     if (comptime blockingMode()) return error.SkipZigTest;
