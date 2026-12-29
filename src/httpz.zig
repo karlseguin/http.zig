@@ -2506,6 +2506,36 @@ test "httpz: CORS single origin" {
     }
 }
 
+test "httpz: CORS preflight without Sec-Fetch-Mode" {
+    // Browsers don't send Sec-Fetch-* headers to an http:// origin (other than localhost)
+    const stream = testStream(5999);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+
+    {
+        try w.writeAll("OPTIONS /test/cors HTTP/1.1\r\nOrigin: http://test.com\r\nAccess-Control-Request-Method: PUT\r\n\r\n");
+        var res = testReadParsed(stream);
+        defer res.deinit();
+
+        try t.expectEqual(@as(u16, 204), res.status);
+        try t.expectString("*", res.headers.get("Access-Control-Allow-Origin").?);
+        try t.expectString("600", res.headers.get("Access-Control-Max-Age").?);
+        try t.expectString("GET,POST,PUT", res.headers.get("Access-Control-Allow-Methods").?);
+        try t.expectString("authorization,content-type", res.headers.get("Access-Control-Allow-Headers").?);
+    }
+
+    {
+        // not a preflight
+        try w.writeAll("OPTIONS /test/cors HTTP/1.1\r\nOrigin: http://test.com\r\n\r\n");
+        var res = testReadParsed(stream);
+        defer res.deinit();
+
+        try t.expectEqual(@as(u16, 201), res.status);
+        try t.expectEqual(null, res.headers.get("Access-Control-Allow-Methods"));
+    }
+}
+
 test "httpz: CORS multiple origins" {
     const stream = testStream(6001);
     defer stream.close(t.io);

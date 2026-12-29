@@ -916,7 +916,7 @@ The CORS middleware includes an `Access-Control-Allow-Origin` header in response
 For wildcard origins (`*`), the middleware returns `Access-Control-Allow-Origin: *`.
 For specific origins, it echoes back the request's origin if it's in the allowed list.
 
-For OPTIONS requests where `sec-fetch-mode` is set to `cors` (preflight requests), the middleware will also set:
+For OPTIONS requests which have an `Access-Control-Request-Method` header, or where `sec-fetch-mode` is set to `cors` (preflight requests), the middleware will also set:
 
 - `Access-Control-Allow-Headers` (if configured)
 - `Access-Control-Allow-Methods` (if configured)

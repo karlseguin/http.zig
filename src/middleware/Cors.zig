@@ -63,12 +63,13 @@ pub fn execute(self: *const Cors, req: *httpz.Request, res: *httpz.Response, exe
         return executor.next();
     }
 
-    const mode = req.header("sec-fetch-mode") orelse {
-        return executor.next();
-    };
-
-    if (std.mem.eql(u8, mode, "cors") == false) {
-        return executor.next();
+    // Access-Control-Request-Method is what makes this a preflight. Browsers only
+    // send Sec-Fetch-Mode to a trustworthy origin (https or localhost).
+    if (req.header("access-control-request-method") == null) {
+        const mode = req.header("sec-fetch-mode") orelse "";
+        if (std.mem.eql(u8, mode, "cors") == false) {
+            return executor.next();
+        }
     }
 
     if (self.headers) |headers| {
