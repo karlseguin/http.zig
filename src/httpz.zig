@@ -324,7 +324,7 @@ pub fn Server(comptime H: type) type {
                 ._middlewares = &.{},
                 ._middleware_registry = .{},
                 ._websocket_state = websocket_state,
-                ._router = try Router(H, ActionArg).init(arena.allocator(), default_dispatcher, handler),
+                ._router = Router(H, ActionArg).init(arena.allocator(), default_dispatcher, handler),
                 ._max_request_per_connection = config.timeout.request_count orelse MAX_REQUEST_COUNT,
             };
         }
@@ -411,11 +411,11 @@ pub fn Server(comptime H: type) type {
                 var started: usize = 0;
                 defer for (0..started) |i| {
                     workers[i].deinit();
-                };
+                }
 
                 errdefer for (0..started) |i| {
                     workers[i].stop();
-                };
+                }
 
                 var ready_sem = Io.Semaphore{};
                 const threads = try self.arena.alloc(Thread, workers.len);
@@ -2995,7 +2995,7 @@ test "websocket: stress" {
         srv.stop();
         if (stress_listen_thread) |thrd| thrd.join();
         srv.deinit();
-    };
+    }
 
     var threads: [num_clients]Thread = undefined;
     for (0..num_clients) |i| {
@@ -3514,8 +3514,8 @@ const TestMiddleware = struct {
     }
 
     fn execute(self: *const TestMiddleware, req: *Request, _: *Response, executor: anytype) !void {
-        try req.middlewares.put("text_middleware_1", (try req.arena.dupe(u8, self.v1)).ptr);
-        try req.middlewares.put("text_middleware_2", (try req.arena.dupe(u8, self.v2)).ptr);
+        try req.middlewares.put(req.arena, "text_middleware_1", (try req.arena.dupe(u8, self.v1)).ptr);
+        try req.middlewares.put(req.arena, "text_middleware_2", (try req.arena.dupe(u8, self.v2)).ptr);
         return executor.next();
     }
 };

@@ -83,7 +83,7 @@ pub const Request = struct {
     // Arbitrary place for middlewares (or really anyone), to store data.
     // Middleware can store data here while executing, and then provide a function
     // to retrieved the [typed] data to the action.
-    middlewares: *std.StringHashMap(*anyopaque),
+    middlewares: *std.hash_map.String(*anyopaque),
 
     pub const State = Self.State;
 
@@ -705,7 +705,7 @@ pub const State = struct {
             .buffer_pool = buffer_pool,
             .lazy_read_size = config.lazy_read_size,
             .max_body_size = config.max_body_size orelse 1_048_576,
-            .middlewares = std.StringHashMap(*anyopaque).init(arena),
+            .middlewares = .empty,
             .qs = try StringKeyValue.init(arena, config.max_query_count orelse 32),
             .fd = try StringKeyValue.init(arena, config.max_form_count orelse 0),
             .mfd = try MultiFormKeyValue.init(arena, config.max_multiform_count orelse 0),
@@ -2335,14 +2335,14 @@ test "request: fuzz" {
                 ctx.write("?");
             }
 
-            var query = std.StringHashMap([]const u8).init(aa);
+            var query: std.hash_map.String([]const u8) = .empty;
             for (0..number_of_qs) |_| {
                 const key = t.randomString(random, aa, 20);
                 const value = t.randomString(random, aa, 20);
                 if (!query.contains(key)) {
                     // TODO: figure out how we want to handle duplicate query values
                     // (the spec doesn't specify what to do)
-                    query.put(key, value) catch unreachable;
+                    query.put(aa, key, value) catch unreachable;
                     ctx.write(key);
                     ctx.write("=");
                     ctx.write(value);
@@ -2352,14 +2352,14 @@ test "request: fuzz" {
 
             ctx.write(" HTTP/1.1\r\n");
 
-            var headers = std.StringHashMap([]const u8).init(aa);
+            var headers: std.hash_map.String([]const u8) = .empty;
             for (0..random.uintAtMost(u8, 4)) |_| {
                 const name = t.randomString(random, aa, 20);
                 const value = t.randomString(random, aa, 20);
                 if (!headers.contains(name)) {
                     // TODO: figure out how we want to handle duplicate query values
                     // Note, the spec says we should merge these!
-                    headers.put(name, value) catch unreachable;
+                    headers.put(aa, name, value) catch unreachable;
                     ctx.write(name);
                     ctx.write(": ");
                     ctx.write(value);
@@ -2373,7 +2373,7 @@ test "request: fuzz" {
             } else {
                 body = t.randomString(random, aa, 8000);
                 const cl = std.fmt.allocPrint(aa, "{d}", .{body.?.len}) catch unreachable;
-                headers.put("content-length", cl) catch unreachable;
+                headers.put(aa, "content-length", cl) catch unreachable;
                 ctx.write("content-length: ");
                 ctx.write(cl);
                 ctx.write("\r\n\r\n");
