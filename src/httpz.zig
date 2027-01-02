@@ -324,7 +324,7 @@ pub fn Server(comptime H: type) type {
                 ._middlewares = &.{},
                 ._middleware_registry = .{},
                 ._websocket_state = websocket_state,
-                ._router = try Router(H, ActionArg).init(arena.allocator(), default_dispatcher, handler),
+                ._router = Router(H, ActionArg).init(arena.allocator(), default_dispatcher, handler),
                 ._max_request_per_connection = config.timeout.request_count orelse MAX_REQUEST_COUNT,
             };
         }
@@ -411,11 +411,11 @@ pub fn Server(comptime H: type) type {
                 var started: usize = 0;
                 defer for (0..started) |i| {
                     workers[i].deinit();
-                };
+                }
 
                 errdefer for (0..started) |i| {
                     workers[i].stop();
-                };
+                }
 
                 var ready_sem = Io.Semaphore{};
                 const threads = try self.arena.alloc(Thread, workers.len);
@@ -2335,6 +2335,57 @@ test "httpz: middlewares" {
     }
 }
 
+test "httpz: middleware data on a keepalive connection" {
+    const M = struct {
+        pub const Config = struct {};
+
+        pub fn init(_: @This().Config) !@This() {
+            return .{};
+        }
+
+        pub fn execute(_: *const @This(), req: *Request, _: *Response, executor: anytype) !void {
+            const user = try req.arena.create(u32);
+            user.* = 9001;
+            try req.middlewares.put(req.arena, "user", @ptrCast(user));
+            return executor.next();
+        }
+
+        fn action(req: *Request, res: *Response) !void {
+            // would overwrite the map if it was still using a previous request's memory
+            const scratch = try req.arena.alloc(u8, 1024);
+            @memset(scratch, 'A');
+
+            const user: *u32 = @ptrCast(@alignCast(req.middlewares.get("user") orelse return error.MissingUser));
+            try res.json(.{ .user = user.* }, .{});
+        }
+    };
+
+    // 1 thread, so that every request uses the same thread buffer
+    var server = try Server(void).init(t.io, t.allocator, .{ .address = .localhost(6960), .thread_pool = .{ .count = 1 } }, {});
+    defer server.deinit();
+
+    const mw = try server.middleware(M, .{});
+    var router = try server.router(.{ .middlewares = &.{mw} });
+    router.get("/", M.action, .{});
+
+    const thread = try server.listenInNewThread();
+    defer thread.join();
+    defer server.stop();
+
+    const stream = testStream(6960);
+    defer stream.close(t.io);
+    var writer = stream.writer(t.io, &.{});
+    const w = &writer.interface;
+
+    for (0..3) |_| {
+        try w.writeAll("GET / HTTP/1.1\r\n\r\n");
+        try w.flush();
+        var res = testReadParsed(stream);
+        defer res.deinit();
+        try res.expectJson(.{ .user = 9001 });
+    }
+}
+
 test "httpz: CORS" {
     const stream = testStream(5992);
     defer stream.close(t.io);
@@ -2995,7 +3046,7 @@ test "websocket: stress" {
         srv.stop();
         if (stress_listen_thread) |thrd| thrd.join();
         srv.deinit();
-    };
+    }
 
     var threads: [num_clients]Thread = undefined;
     for (0..num_clients) |i| {
@@ -3514,8 +3565,8 @@ const TestMiddleware = struct {
     }
 
     fn execute(self: *const TestMiddleware, req: *Request, _: *Response, executor: anytype) !void {
-        try req.middlewares.put("text_middleware_1", (try req.arena.dupe(u8, self.v1)).ptr);
-        try req.middlewares.put("text_middleware_2", (try req.arena.dupe(u8, self.v2)).ptr);
+        try req.middlewares.put(req.arena, "text_middleware_1", (try req.arena.dupe(u8, self.v1)).ptr);
+        try req.middlewares.put(req.arena, "text_middleware_2", (try req.arena.dupe(u8, self.v2)).ptr);
         return executor.next();
     }
 };

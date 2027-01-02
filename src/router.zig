@@ -6,7 +6,7 @@ const Request = httpz.Request;
 const Response = httpz.Response;
 
 const Allocator = std.mem.Allocator;
-const StringHashMap = std.StringHashMap;
+const StringHashMap = std.hash_map.String;
 
 fn RouteConfig(comptime Handler: type, comptime Action: type) type {
     const Dispatcher = httpz.Dispatcher(Handler, Action);
@@ -50,22 +50,22 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
         const Self = @This();
 
         // We expect allocator to be an Arena
-        pub fn init(allocator: Allocator, dispatcher: Dispatcher, handler: Handler) !Self {
+        pub fn init(allocator: Allocator, dispatcher: Dispatcher, handler: Handler) Self {
             return .{
                 .handler = handler,
                 ._allocator = allocator,
                 .dispatcher = dispatcher,
                 .middlewares = &.{},
-                ._get = try P.init(allocator),
-                ._head = try P.init(allocator),
-                ._post = try P.init(allocator),
-                ._put = try P.init(allocator),
-                ._patch = try P.init(allocator),
-                ._trace = try P.init(allocator),
-                ._delete = try P.init(allocator),
-                ._options = try P.init(allocator),
-                ._connect = try P.init(allocator),
-                ._other = .{},
+                ._get = .empty,
+                ._head = .empty,
+                ._post = .empty,
+                ._put = .empty,
+                ._patch = .empty,
+                ._trace = .empty,
+                ._delete = .empty,
+                ._options = .empty,
+                ._connect = .empty,
+                ._other = .empty,
             };
         }
 
@@ -166,7 +166,7 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
             const gop = try self._other.getOrPut(allocator, m);
             if (gop.found_existing == false) {
                 gop.key_ptr.* = try allocator.dupe(u8, m);
-                gop.value_ptr.* = try P.init(allocator);
+                gop.value_ptr.* = .empty;
             }
             return self.addRoute(gop.value_ptr, path, action, config);
         }
@@ -222,7 +222,7 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
                         route_part = child;
                     } else {
                         const child = try allocator.create(P);
-                        child.clear(allocator);
+                        child.* = .empty;
                         route_part.param_part = child;
                         route_part = child;
                     }
@@ -237,17 +237,17 @@ pub fn Router(comptime Handler: type, comptime Action: type) type {
                         route_part = child;
                     } else {
                         const child = try allocator.create(P);
-                        child.clear(allocator);
+                        child.* = .empty;
                         route_part.glob = child;
                         route_part = child;
                     }
                 } else {
-                    const gop = try route_part.parts.getOrPut(part);
+                    const gop = try route_part.parts.getOrPut(allocator, part);
                     if (gop.found_existing) {
                         route_part = gop.value_ptr;
                     } else {
                         route_part = gop.value_ptr;
-                        route_part.clear(allocator);
+                        route_part.* = .empty;
                     }
                 }
             }
@@ -436,25 +436,14 @@ pub fn Part(comptime A: type) type {
 
         const Self = @This();
 
-        pub fn init(allocator: Allocator) !Self {
-            return Self{
-                .glob = null,
-                .glob_all = false,
-                .action = null,
-                .param_part = null,
-                .param_names = null,
-                .parts = StringHashMap(Part(A)).init(allocator),
-            };
-        }
-
-        pub fn clear(self: *Self, allocator: Allocator) void {
-            self.glob = null;
-            self.glob_all = false;
-            self.action = null;
-            self.param_part = null;
-            self.param_names = null;
-            self.parts = StringHashMap(Part(A)).init(allocator);
-        }
+        pub const empty: Self = .{
+            .glob = null,
+            .glob_all = false,
+            .action = null,
+            .param_part = null,
+            .param_names = null,
+            .parts = .empty,
+        };
     };
 }
 
@@ -524,7 +513,7 @@ test "route: root" {
     defer t.reset();
 
     var params = try Params.init(t.arena.allocator(), 5);
-    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {});
 
     router.get("/", testRoute1, .{});
     router.put("/", testRoute2, .{});
@@ -556,7 +545,7 @@ test "route: static" {
     defer t.reset();
 
     var params = try Params.init(t.arena.allocator(), 5);
-    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {});
 
     router.get("hello/world", testRoute1, .{});
     router.get("/over/9000/", testRoute2, .{});
@@ -593,7 +582,7 @@ test "route: params" {
     defer t.reset();
 
     var params = try Params.init(t.arena.allocator(), 5);
-    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {});
 
     router.get("/:p1", testRoute1, .{});
     router.get("/users/:p2", testRoute2, .{});
@@ -660,7 +649,7 @@ test "route: glob" {
     defer t.reset();
 
     var params = try Params.init(t.arena.allocator(), 5);
-    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {});
 
     router.get("/*", testRoute1, .{});
     router.get("/users/*", testRoute2, .{});
@@ -709,7 +698,7 @@ test "route: middlewares no global" {
     const m3 = fakeMiddleware(&.{ .id = 3 });
 
     var params = try Params.init(t.arena.allocator(), 5);
-    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {});
 
     {
         router.get("/1", testRoute1, .{});
@@ -764,7 +753,7 @@ test "route: middlewares with global" {
     const m5 = fakeMiddleware(&.{ .id = 5 });
 
     var params = try Params.init(t.arena.allocator(), 5);
-    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {}) catch unreachable;
+    var router = Router(void, httpz.Action(void)).init(t.arena.allocator(), testDispatcher1, {});
     router.middlewares = &.{ m4, m5 };
 
     {
@@ -855,7 +844,7 @@ const FakeMiddlewareImpl = struct {
 //  var params = try Params.init(t.allocator, 5);
 //  defer params.deinit();
 
-//  var router = Router(u32).init(t.allocator, 9999999) catch unreachable;
+//  var router = Router(u32).init(t.allocator, 9999999);
 //  defer router.deinit();
 //  router.get("/:any/users", 1, .{});
 //  router.get("/hello/users/test", 2, .{});

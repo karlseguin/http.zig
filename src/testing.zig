@@ -87,7 +87,7 @@ pub const Testing = struct {
         }
 
         pub fn deinit(self: *Response) void {
-            self.headers.deinit();
+            self.headers.deinit(self.allocator);
             self.allocator.free(self.raw);
         }
     };
@@ -250,7 +250,7 @@ pub fn parseWithAllocator(allocator: Allocator, data: []u8) !Testing.Response {
 
     var status: u16 = 0;
     var header_length: usize = 0;
-    var headers = std.StringHashMap([]const u8).init(allocator);
+    var headers: std.hash_map.String([]const u8) = .empty;
 
     var it = std.mem.splitSequence(u8, raw, "\r\n");
     if (it.next()) |line| {
@@ -265,7 +265,7 @@ pub fn parseWithAllocator(allocator: Allocator, data: []u8) !Testing.Response {
         if (line.len == 0) break;
         if (std.mem.indexOfScalar(u8, line, ':')) |index| {
             // +2 to strip out the leading space
-            headers.put(line[0..index], line[index + 2 ..]) catch unreachable;
+            headers.put(allocator, line[0..index], line[index + 2 ..]) catch unreachable;
         } else {
             return error.InvalidHeader;
         }
