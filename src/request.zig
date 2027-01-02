@@ -749,7 +749,9 @@ pub const State = struct {
         self.mfd.reset();
         self.params.reset();
         self.headers.reset();
-        self.middlewares.clearRetainingCapacity();
+        // Allocated from req.arena, which doesn't outlive the request, so the
+        // capacity can't be retained.
+        self.middlewares = .empty;
     }
 
     // returns true if the header has been fully parsed
